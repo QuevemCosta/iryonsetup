@@ -133,6 +133,52 @@ pub fn is_winget_available() -> bool {
     matches!(cmd.output(), Ok(out) if out.status.success())
 }
 
+/// Tenta instalar ou restaurar o `winget` (Microsoft.DesktopAppInstaller) via PowerShell
+/// em segundo plano, retornando um `Receiver<Result<(), String>>`.
+pub fn start_winget_install() -> Receiver<Result<(), String>> {
+    let (tx, rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let script = r#"
+            $ErrorActionPreference = 'Stop'
+            try {
+                Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction Stop
+            } catch {
+                $bundle = Join-Path $env:TEMP 'Microsoft.DesktopAppInstaller.msixbundle'
+                Invoke-WebRequest -Uri 'https://aka.ms/getwinget' -OutFile $bundle -UseBasicParsing
+                Add-AppxPackage -Path $bundle
+                Remove-Item -Path $bundle -Force -ErrorAction SilentlyContinue
+            }
+        "#;
+
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ]);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let res = match cmd.output() {
+            Ok(out) if out.status.success() && is_winget_available() => Ok(()),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                Err(if stderr.is_empty() { stdout } else { stderr })
+            }
+            Err(e) => Err(format!("Falha ao iniciar powershell.exe: {e}")),
+        };
+
+        let _ = tx.send(res);
+    });
+
+    rx
+}
+
 /// Instala silenciosamente um único pacote usando `winget.exe` diretamente.
 pub fn install_program_via_winget(winget_id: &str) -> Result<(), String> {
     let mut cmd = Command::new("winget.exe");

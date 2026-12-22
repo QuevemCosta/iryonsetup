@@ -1,33 +1,138 @@
 //! Interface gráfica nativa e leve do Iryon Setup utilizando `eframe` / `egui`.
 //!
-//! Mantém o consumo de memória RAM mínimo por não depender de WebView/Chromium.
-//! A interface apenas exibe o estado e coleta as escolhas do usuário, delegando
-//! toda a lógica de sistema para `crate::optimizations`.
+//! Implementa temas Claro/Escuro persistentes, layout responsivo sem vazamento
+//! horizontal, ícones dos programas essenciais e pré-visualização OEM 120×120.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use eframe::egui;
+use eframe::egui::{self, Color32, Label, Margin, RichText, Rounding, Stroke, Vec2};
 
-use crate::oem::{convert_and_install_logo, pick_logo_image_file, OemInfo};
+use crate::oem::{convert_and_install_logo, format_br_phone, pick_logo_image_file, OemInfo};
 use crate::optimizations::{
-    apply_pending_changes, load_optimizations_for_os, OptimizationItem, OptimizationScope,
+    apply_pending_changes, load_optimizations_for_os, OptimizationId, OptimizationItem,
+    OptimizationScope,
 };
 use crate::os::WindowsVersion;
+use crate::program_icons::load_program_icon;
 use crate::programs::{
-    is_winget_available, load_essential_programs, start_batch_install, InstallProgressEvent,
-    ProgramCategory, ProgramInstallState, ProgramItem,
+    is_winget_available, load_essential_programs, start_batch_install, start_winget_install,
+    InstallProgressEvent, ProgramCategory, ProgramInstallState, ProgramItem,
 };
 use crate::system::powershell::run_powershell;
+use crate::system::registry::{read_string, write_string, RegRoot};
+
+const THEME_REG_SUBKEY: &str = r"Software\IryonSetup";
+const THEME_REG_VALUE: &str = "Theme";
+
+/// Tema visual da aplicação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    fn load() -> Self {
+        match read_string(RegRoot::Hkcu, THEME_REG_SUBKEY, THEME_REG_VALUE).as_deref() {
+            Some("light") => Self::Light,
+            _ => Self::Dark,
+        }
+    }
+
+    fn save(self) {
+        let val = match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        };
+        let _ = write_string(RegRoot::Hkcu, THEME_REG_SUBKEY, THEME_REG_VALUE, val);
+    }
+
+    fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    fn palette(self) -> ThemePalette {
+        match self {
+            Self::Dark => ThemePalette {
+                bg_main: Color32::from_rgb(0x1F, 0x24, 0x2B),
+                bg_card: Color32::from_rgb(0x2A, 0x30, 0x3A),
+                bg_input: Color32::from_rgb(0x18, 0x1C, 0x22),
+                border: Color32::from_rgb(0x36, 0x3E, 0x4A),
+                text_primary: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+                text_secondary: Color32::from_rgb(0x94, 0xA3, 0xB8),
+                accent: Color32::from_rgb(0x0E, 0x74, 0x90),
+                accent_hover: Color32::from_rgb(0x15, 0x5E, 0x75),
+                selected_tint: Color32::from_rgb(0x1E, 0x36, 0x42),
+                secondary_btn_bg: Color32::from_rgb(0x32, 0x39, 0x44),
+                os_badge_bg: Color32::from_rgb(0x22, 0x30, 0x3E),
+                os_badge_text: Color32::from_rgb(0x7D, 0xD3, 0xFC),
+                status_ok: Color32::from_rgb(0x4A, 0xDE, 0x80),
+                status_err: Color32::from_rgb(0xF8, 0x71, 0x71),
+                is_dark: true,
+            },
+            Self::Light => ThemePalette {
+                bg_main: Color32::from_rgb(0xF3, 0xF4, 0xF6),
+                bg_card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                bg_input: Color32::from_rgb(0xF9, 0xFA, 0xFB),
+                border: Color32::from_rgb(0xD1, 0xD5, 0xDB),
+                text_primary: Color32::from_rgb(0x11, 0x18, 0x27),
+                text_secondary: Color32::from_rgb(0x4B, 0x55, 0x63),
+                accent: Color32::from_rgb(0x0E, 0x74, 0x90),
+                accent_hover: Color32::from_rgb(0x08, 0x91, 0xB2),
+                selected_tint: Color32::from_rgb(0xE6, 0xF4, 0xF7),
+                secondary_btn_bg: Color32::from_rgb(0xE5, 0xE7, 0xEB),
+                os_badge_bg: Color32::from_rgb(0xE0, 0xF2, 0xFE),
+                os_badge_text: Color32::from_rgb(0x03, 0x69, 0xA1),
+                status_ok: Color32::from_rgb(0x15, 0x80, 0x3D),
+                status_err: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+                is_dark: false,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ThemePalette {
+    bg_main: Color32,
+    bg_card: Color32,
+    bg_input: Color32,
+    border: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+    accent: Color32,
+    accent_hover: Color32,
+    selected_tint: Color32,
+    secondary_btn_bg: Color32,
+    os_badge_bg: Color32,
+    os_badge_text: Color32,
+    status_ok: Color32,
+    status_err: Color32,
+    is_dark: bool,
+}
 
 /// Abas principais da aplicação.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Optimizations,
-    /// Edição de informações OEM no Registro (`OEMInformation`).
     OemInfo,
-    /// Instalação de programas essenciais de terceiros via `winget`.
     Programs,
+}
+
+/// Modal centralizado para feedback claro de sucesso ou erro com possível solução.
+#[derive(Debug, Clone)]
+struct FeedbackModal {
+    is_error: bool,
+    title: String,
+    message: String,
+    solution: Option<String>,
+    offer_restart_explorer: bool,
+    offer_install_winget: bool,
 }
 
 /// Estado visual da aplicação `egui`.
@@ -37,10 +142,19 @@ pub struct IryonApp {
     oem_info: OemInfo,
     programs: Vec<ProgramItem>,
     install_rx: Option<Receiver<InstallProgressEvent>>,
+    winget_available: bool,
+    winget_install_rx: Option<Receiver<Result<(), String>>>,
+    feedback_modal: Option<FeedbackModal>,
     active_tab: ActiveTab,
+    theme_mode: ThemeMode,
+    applied_theme: Option<ThemeMode>,
     status_message: Option<String>,
     status_is_error: bool,
     needs_explorer_restart: bool,
+    app_logo_tex: Option<egui::TextureHandle>,
+    program_icons: HashMap<&'static str, egui::TextureHandle>,
+    oem_preview_tex: Option<egui::TextureHandle>,
+    oem_preview_loaded_path: String,
 }
 
 impl IryonApp {
@@ -50,22 +164,272 @@ impl IryonApp {
         let items = load_optimizations_for_os(os_version);
         let oem_info = OemInfo::load_from_registry();
         let programs = load_essential_programs();
+        let theme_mode = ThemeMode::load();
+        let winget_available = is_winget_available();
         Self {
             os_version,
             items,
             oem_info,
             programs,
             install_rx: None,
+            winget_available,
+            winget_install_rx: None,
+            feedback_modal: None,
             active_tab: ActiveTab::Optimizations,
+            theme_mode,
+            applied_theme: None,
             status_message: None,
             status_is_error: false,
             needs_explorer_restart: false,
+            app_logo_tex: None,
+            program_icons: HashMap::new(),
+            oem_preview_tex: None,
+            oem_preview_loaded_path: String::new(),
         }
     }
 
-    /// Processa eventos vindos da thread de instalação do `winget`.
+    fn show_success_modal(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        solution: Option<String>,
+        offer_restart_explorer: bool,
+    ) {
+        let msg = message.into();
+        self.status_is_error = false;
+        self.status_message = Some(msg.clone());
+        self.feedback_modal = Some(FeedbackModal {
+            is_error: false,
+            title: title.into(),
+            message: msg,
+            solution,
+            offer_restart_explorer,
+            offer_install_winget: false,
+        });
+    }
+
+    fn show_error_modal(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        solution: Option<String>,
+        offer_install_winget: bool,
+    ) {
+        let msg = message.into();
+        self.status_is_error = true;
+        self.status_message = Some(msg.clone());
+        self.feedback_modal = Some(FeedbackModal {
+            is_error: true,
+            title: title.into(),
+            message: msg,
+            solution,
+            offer_restart_explorer: false,
+            offer_install_winget,
+        });
+    }
+
+    fn suggest_solution(err: &str) -> String {
+        let lower = err.to_lowercase();
+        if lower.contains("acesso negado") || lower.contains("access is denied") || lower.contains("os error 5") {
+            "Execute o Iryon Setup como Administrador (clique direito -> Executar como administrador) e verifique se o antivírus não está bloqueando o Registro.".to_string()
+        } else if lower.contains("winget") {
+            "Clique em \"Instalar Winget\" ou instale o \"Instalador de Aplicativo\" pela Microsoft Store e tente novamente.".to_string()
+        } else if lower.contains("network") || lower.contains("rede") || lower.contains("resolve") || lower.contains("http") || lower.contains("connection") {
+            "Verifique sua conexão com a internet, proxy ou firewall e tente novamente.".to_string()
+        } else if lower.contains("imagem") || lower.contains("bmp") || lower.contains("png") || lower.contains("jpg") {
+            "Verifique se o arquivo de imagem existe, não está corrompido e está no formato PNG, JPG ou BMP.".to_string()
+        } else {
+            "Verifique se o programa está sendo executado como Administrador, tente recarregar o estado e execute a operação novamente.".to_string()
+        }
+    }
+
+    fn sync_theme_and_textures(&mut self, ctx: &egui::Context) {
+        if self.applied_theme != Some(self.theme_mode) {
+            self.applied_theme = Some(self.theme_mode);
+            let p = self.theme_mode.palette();
+
+            let mut visuals = if p.is_dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+
+            visuals.window_fill = p.bg_main;
+            visuals.panel_fill = p.bg_main;
+            visuals.extreme_bg_color = p.bg_input;
+            visuals.faint_bg_color = p.bg_card;
+
+            visuals.widgets.noninteractive.bg_fill = p.bg_card;
+            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+            visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+
+            visuals.widgets.inactive.bg_fill = p.bg_input;
+            visuals.widgets.inactive.weak_bg_fill = p.secondary_btn_bg;
+            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+
+            visuals.widgets.hovered.bg_fill = p.bg_input;
+            visuals.widgets.hovered.weak_bg_fill = p.secondary_btn_bg;
+            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent_hover);
+            visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+
+            visuals.widgets.active.bg_fill = p.accent;
+            visuals.widgets.active.weak_bg_fill = p.accent;
+            visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
+            visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+
+            visuals.selection.bg_fill = p.accent;
+            visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
+
+            ctx.set_visuals(visuals);
+        }
+
+        if self.app_logo_tex.is_none() {
+            if let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon.png")) {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                self.app_logo_tex = Some(ctx.load_texture(
+                    "iryon_app_logo",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+
+        if self.program_icons.is_empty() {
+            for prog in &self.programs {
+                let id = prog.entry.winget_id;
+                let tex = load_program_icon(ctx, id);
+                self.program_icons.insert(id, tex);
+            }
+        }
+    }
+
+    fn sync_oem_preview_texture(&mut self, ctx: &egui::Context, force_reload: bool) {
+        let trimmed = self.oem_info.logo.trim();
+        if !force_reload && trimmed == self.oem_preview_loaded_path {
+            return;
+        }
+        self.oem_preview_loaded_path = trimmed.to_string();
+
+        if trimmed.is_empty() || !Path::new(trimmed).exists() {
+            self.oem_preview_tex = None;
+            return;
+        }
+
+        if let Ok(img) = image::open(trimmed) {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            self.oem_preview_tex = Some(ctx.load_texture(
+                "oem_logo_preview",
+                color_img,
+                egui::TextureOptions::LINEAR,
+            ));
+        } else {
+            self.oem_preview_tex = None;
+        }
+    }
+
+    fn primary_button(
+        ui: &mut egui::Ui,
+        p: ThemePalette,
+        text: &str,
+        enabled: bool,
+    ) -> egui::Response {
+        let fill = if enabled {
+            p.accent
+        } else {
+            p.secondary_btn_bg
+        };
+        let text_color = if enabled {
+            Color32::WHITE
+        } else {
+            p.text_secondary
+        };
+        let btn = egui::Button::new(RichText::new(text).color(text_color).strong())
+            .fill(fill)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if enabled { p.accent } else { p.border },
+            ))
+            .rounding(Rounding::same(6.0))
+            .min_size(Vec2::new(0.0, 30.0));
+        ui.add_enabled(enabled, btn)
+    }
+
+    fn secondary_button(
+        ui: &mut egui::Ui,
+        p: ThemePalette,
+        text: &str,
+        enabled: bool,
+    ) -> egui::Response {
+        let btn = egui::Button::new(RichText::new(text).color(p.text_primary))
+            .fill(p.secondary_btn_bg)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(6.0))
+            .min_size(Vec2::new(0.0, 30.0));
+        ui.add_enabled(enabled, btn)
+    }
+
+    fn info_tooltip_badge(ui: &mut egui::Ui, p: ThemePalette, tooltip: &str) {
+        let badge = egui::Button::new(RichText::new("i").small().strong().color(p.text_secondary))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(10.0))
+            .min_size(Vec2::splat(18.0));
+        ui.add(badge).on_hover_text(tooltip);
+    }
+
+    fn friendly_description(id: OptimizationId) -> &'static str {
+        match id {
+            OptimizationId::DisableTelemetry => {
+                "Impede o envio de dados de uso e diagnóstico à Microsoft."
+            }
+            OptimizationId::DisableTransparency => {
+                "Desliga transparências de janelas para economizar memória e GPU."
+            }
+            OptimizationId::OptimizeVisualEffects => {
+                "Mantém apenas fontes suaves e miniaturas, deixando o sistema mais ágil."
+            }
+            OptimizationId::Win10RemoveBloatware => {
+                "Desinstala Xbox, Clima, Notícias, Dicas, 3D Viewer e apps similares."
+            }
+            OptimizationId::Win10DisableNewsAndInterests => {
+                "Oculta e desativa o feed de notícias da barra de tarefas."
+            }
+            OptimizationId::Win10DisableCortana => {
+                "Bloqueia a inicialização e execução da Cortana em segundo plano."
+            }
+            OptimizationId::Win11DisableWidgets => {
+                "Oculta o painel de Widgets da barra de tarefas."
+            }
+            OptimizationId::Win11DisableCopilot => {
+                "Desabilita o botão e a integração do Windows Copilot."
+            }
+            OptimizationId::Win11DisableTeamsChat => {
+                "Oculta o ícone e remove o pacote Microsoft Teams."
+            }
+            OptimizationId::Win11RemoveHeavyApps => {
+                "Remove Vincular ao Celular, Cortana, Clipchamp, Xbox e Clima."
+            }
+        }
+    }
+
+    fn pending_changes_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.checked != item.initial_state)
+            .count()
+    }
+
+    fn selected_optimizations_count(&self) -> usize {
+        self.items.iter().filter(|item| item.checked).count()
+    }
+
     fn poll_install_events(&mut self, ctx: &egui::Context) {
-        let mut finished_batch = false;
+        let mut completed: Option<(usize, usize)> = None;
 
         if let Some(rx) = &self.install_rx {
             while let Ok(event) = rx.try_recv() {
@@ -106,254 +470,794 @@ impl IryonApp {
                         success_count,
                         error_count,
                     } => {
-                        finished_batch = true;
-                        if error_count == 0 {
-                            self.status_is_error = false;
-                            self.status_message = Some(format!(
-                                "{success_count} programa(s) instalado(s)/atualizado(s) com sucesso."
-                            ));
-                        } else {
-                            self.status_is_error = true;
-                            self.status_message = Some(format!(
-                                "Instalação concluída: {success_count} sucesso(s), {error_count} falha(s)."
-                            ));
-                        }
+                        completed = Some((success_count, error_count));
                     }
                 }
             }
         }
 
-        if finished_batch {
+        if let Some((success_count, error_count)) = completed {
             self.install_rx = None;
+            if error_count == 0 {
+                self.show_success_modal(
+                    "Instalação concluída",
+                    format!(
+                        "{success_count} programa(s) instalado(s)/atualizado(s) com sucesso."
+                    ),
+                    None,
+                    false,
+                );
+            } else {
+                let msg = format!(
+                    "Instalação concluída com falhas: {success_count} sucesso(s), {error_count} falha(s)."
+                );
+                self.show_error_modal(
+                    "Falha ao instalar programas",
+                    msg,
+                    Some("Passe o mouse sobre \"Erro\" no card do aplicativo para ver o detalhe, verifique sua conexão com a internet e tente novamente.".to_string()),
+                    false,
+                );
+            }
         } else if self.install_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
+
+        // Acompanha instalação do próprio winget
+        let mut winget_done = None;
+        if let Some(rx) = &self.winget_install_rx {
+            if let Ok(res) = rx.try_recv() {
+                winget_done = Some(res);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+        if let Some(res) = winget_done {
+            self.winget_install_rx = None;
+            match res {
+                Ok(()) => {
+                    self.winget_available = true;
+                    self.show_success_modal(
+                        "Winget instalado",
+                        "O winget (Instalador de Aplicativo) foi instalado e está pronto para uso.",
+                        None,
+                        false,
+                    );
+                }
+                Err(err) => {
+                    self.winget_available = is_winget_available();
+                    let sol = Self::suggest_solution(&err);
+                    self.show_error_modal(
+                        "Não foi possível instalar o Winget",
+                        format!("Falha ao instalar o winget: {err}"),
+                        Some(format!(
+                            "{sol} Alternativamente, abra a Microsoft Store e atualize o \"Instalador de Aplicativo\"."
+                        )),
+                        true,
+                    );
+                }
+            }
+        }
     }
 
-    /// Renderiza uma categoria da aba de Programas Essenciais.
-    fn render_program_category(
+    fn render_header(&mut self, ui: &mut egui::Ui) {
+        let p = self.theme_mode.palette();
+
+        ui.horizontal(|ui| {
+            if let Some(tex) = &self.app_logo_tex {
+                ui.image(egui::load::SizedTexture::new(tex.id(), Vec2::splat(26.0)));
+                ui.add_space(4.0);
+            }
+            ui.label(
+                RichText::new("Iryon Setup")
+                    .strong()
+                    .size(18.0)
+                    .color(p.text_primary),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let theme_label = match self.theme_mode {
+                    ThemeMode::Dark => "Tema Claro",
+                    ThemeMode::Light => "Tema Escuro",
+                };
+                if Self::secondary_button(ui, p, theme_label, true).clicked() {
+                    self.theme_mode = self.theme_mode.toggled();
+                    self.theme_mode.save();
+                }
+
+                egui::Frame::none()
+                    .fill(p.os_badge_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(Rounding::same(14.0))
+                    .inner_margin(Margin::symmetric(12.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("SO: {}", self.os_version.display_name()))
+                                .small()
+                                .strong()
+                                .color(p.os_badge_text),
+                        );
+                    });
+            });
+        });
+
+        ui.add_space(10.0);
+
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(18.0))
+            .inner_margin(Margin::same(4.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let tabs = [
+                        (ActiveTab::Optimizations, "Otimizações do Sistema"),
+                        (ActiveTab::OemInfo, "Informações OEM"),
+                        (ActiveTab::Programs, "Programas Essenciais"),
+                    ];
+                    for (tab, label) in tabs {
+                        let active = self.active_tab == tab;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .color(if active {
+                                    Color32::WHITE
+                                } else {
+                                    p.text_secondary
+                                })
+                                .strong(),
+                        )
+                        .fill(if active {
+                            p.accent
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(14.0))
+                        .min_size(Vec2::new(0.0, 28.0));
+
+                        if ui.add(btn).clicked() {
+                            self.active_tab = tab;
+                            self.status_message = None;
+                        }
+                    }
+                });
+            });
+    }
+
+    fn render_optimizations_tab(&mut self, ui: &mut egui::Ui) {
+        let p = self.theme_mode.palette();
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Otimizações do Sistema")
+                        .strong()
+                        .size(16.0)
+                        .color(p.text_primary),
+                );
+                ui.label(
+                    RichText::new("Ative ou desative ajustes do Windows e salve em lote ao final.")
+                        .small()
+                        .color(p.text_secondary),
+                );
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if Self::secondary_button(ui, p, "Desmarcar Tudo", true).clicked() {
+                    for item in &mut self.items {
+                        item.checked = false;
+                    }
+                    self.status_message = None;
+                }
+                if Self::secondary_button(ui, p, "Perfil Leve", true).clicked() {
+                    for item in &mut self.items {
+                        item.checked = true;
+                    }
+                    self.status_message = None;
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        self.render_scope_card(
+            ui,
+            "Otimizações Comuns (Windows 10 e 11)",
+            OptimizationScope::Common,
+        );
+
+        if self.os_version.is_win10() {
+            self.render_scope_card(ui, "Exclusivos do Windows 10", OptimizationScope::Windows10);
+        }
+
+        if self.os_version.is_win11() {
+            self.render_scope_card(ui, "Exclusivos do Windows 11", OptimizationScope::Windows11);
+        }
+    }
+
+    fn render_scope_card(&mut self, ui: &mut egui::Ui, heading: &str, scope: OptimizationScope) {
+        let p = self.theme_mode.palette();
+        let indices: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| (item.scope == scope).then_some(idx))
+            .collect();
+
+        if indices.is_empty() {
+            return;
+        }
+
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new(heading).strong().size(14.5).color(p.text_primary));
+                ui.add_space(10.0);
+
+                for (pos, &idx) in indices.iter().enumerate() {
+                    let item = &mut self.items[idx];
+                    let changed = item.checked != item.initial_state;
+                    let friendly_desc = Self::friendly_description(item.id);
+                    let tech_tooltip = item.description;
+
+                    let row_fill = if item.checked {
+                        p.selected_tint
+                    } else {
+                        p.bg_input
+                    };
+                    let row_border = if item.checked { p.accent } else { p.border };
+
+                    egui::Frame::none()
+                        .fill(row_fill)
+                        .stroke(Stroke::new(1.0_f32, row_border))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(12.0, 9.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut item.checked, "");
+
+                                let text_budget = (ui.available_width() - 34.0).max(120.0);
+                                ui.allocate_ui(Vec2::new(text_budget, 0.0), |ui| {
+                                    ui.vertical(|ui| {
+                                        let title = if changed {
+                                            format!("{} *", item.title)
+                                        } else {
+                                            item.title.to_string()
+                                        };
+                                        if ui
+                                            .add(
+                                                Label::new(
+                                                    RichText::new(title)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                )
+                                                .sense(egui::Sense::click())
+                                                .wrap(),
+                                            )
+                                            .clicked()
+                                        {
+                                            item.checked = !item.checked;
+                                        }
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(friendly_desc)
+                                                    .small()
+                                                    .color(p.text_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        Self::info_tooltip_badge(ui, p, tech_tooltip);
+                                    },
+                                );
+                            });
+                        });
+
+                    if pos + 1 < indices.len() {
+                        ui.add_space(8.0);
+                    }
+                }
+            });
+        ui.add_space(12.0);
+    }
+
+    fn render_oem_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        self.sync_oem_preview_texture(ctx, false);
+        let p = self.theme_mode.palette();
+
+        ui.label(
+            RichText::new("Informações do Sistema")
+                .strong()
+                .size(16.0)
+                .color(p.text_primary),
+        );
+        ui.label(
+            RichText::new("Personalize os dados de fabricante e suporte exibidos pelo Windows.")
+                .small()
+                .color(p.text_secondary),
+        );
+        ui.add_space(12.0);
+
+        let avail_w = ui.available_width();
+        let gap = 16.0_f32;
+
+        if avail_w < 620.0 {
+            self.render_oem_form_card(ctx, ui, avail_w);
+            ui.add_space(12.0);
+            self.render_oem_preview_card(ui, avail_w);
+        } else {
+            let preview_w = 240.0_f32;
+            let form_w = (avail_w - preview_w - gap).max(260.0);
+            egui::Grid::new("oem_two_col_grid")
+                .num_columns(2)
+                .spacing([gap, 0.0])
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        self.render_oem_form_card(ctx, ui, form_w);
+                    });
+                    ui.vertical(|ui| {
+                        self.render_oem_preview_card(ui, preview_w);
+                    });
+                    ui.end_row();
+                });
+        }
+    }
+
+    fn render_oem_form_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, outer_w: f32) {
+        let p = self.theme_mode.palette();
+        let defaults = OemInfo::default();
+        let inner_w = (outer_w - 30.0).max(160.0);
+
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                let fields: [(&str, &mut String, &str); 5] = [
+                    ("Fabricante", &mut self.oem_info.manufacturer, &defaults.manufacturer),
+                    ("Modelo", &mut self.oem_info.model, &defaults.model),
+                    (
+                        "Telefone de Suporte",
+                        &mut self.oem_info.support_phone,
+                        &defaults.support_phone,
+                    ),
+                    (
+                        "Horário de Atendimento",
+                        &mut self.oem_info.support_hours,
+                        &defaults.support_hours,
+                    ),
+                    ("Site", &mut self.oem_info.support_url, &defaults.support_url),
+                ];
+
+                for (label, value, hint) in fields {
+                    ui.label(RichText::new(label).small().strong().color(p.text_primary));
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::TextEdit::singleline(value)
+                            .desired_width(inner_w)
+                            .margin(Margin::symmetric(10.0, 7.0))
+                            .hint_text(hint),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                ui.label(RichText::new("Logo (.bmp)").small().strong().color(p.text_primary));
+                ui.add_space(3.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if Self::secondary_button(ui, p, "Selecionar PNG/JPG...", true).clicked() {
+                        if let Some(path) = pick_logo_image_file() {
+                            match convert_and_install_logo(&path) {
+                                Ok(dest_path) => {
+                                    self.oem_info.logo = dest_path;
+                                    self.sync_oem_preview_texture(ctx, true);
+                                    self.show_success_modal(
+                                        "Logo convertido",
+                                        "Logo convertido para BMP 120×120 em C:\\Windows\\System32\\oemlogo.bmp.",
+                                        Some("Clique em \"Salvar Informações OEM\" para gravar o caminho no Registro.".to_string()),
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    let sol = Self::suggest_solution(&err);
+                                    self.show_error_modal("Erro ao converter logo", err, Some(sol), false);
+                                }
+                            }
+                        }
+                    }
+
+                    let remaining = ui.available_width().max(80.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.oem_info.logo)
+                            .desired_width(remaining)
+                            .margin(Margin::symmetric(10.0, 7.0))
+                            .hint_text(&defaults.logo),
+                    );
+                });
+            });
+    }
+
+    fn render_oem_preview_card(&self, ui: &mut egui::Ui, outer_w: f32) {
+        let p = self.theme_mode.palette();
+        let inner_w = (outer_w - 30.0).max(150.0);
+
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                ui.add(
+                    Label::new(
+                        RichText::new("Pré-visualização do Logo (120×120)")
+                            .strong()
+                            .size(14.0)
+                            .color(p.text_primary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(16.0);
+
+                ui.vertical_centered(|ui| {
+                    egui::Frame::none()
+                        .fill(p.bg_input)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::splat(136.0));
+                            ui.set_max_size(Vec2::splat(136.0));
+
+                            if let Some(tex) = &self.oem_preview_tex {
+                                ui.image(egui::load::SizedTexture::new(
+                                    tex.id(),
+                                    Vec2::splat(120.0),
+                                ));
+                            } else {
+                                ui.add_space(46.0);
+                                ui.label(
+                                    RichText::new("Sem logo\n(120×120)")
+                                        .small()
+                                        .color(p.text_secondary),
+                                );
+                            }
+                        });
+                });
+
+                ui.add_space(16.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            "Dica: Selecione um PNG/JPG para conversão automática para BMP 120×120. Campos em branco serão removidos do Registro.",
+                        )
+                        .small()
+                        .color(p.text_secondary),
+                    )
+                    .wrap(),
+                );
+            });
+    }
+
+    fn render_programs_tab(&mut self, ui: &mut egui::Ui) {
+        let p = self.theme_mode.palette();
+        ui.label(
+            RichText::new("Instalação de Programas Essenciais")
+                .strong()
+                .size(16.0)
+                .color(p.text_primary),
+        );
+        ui.label(
+            RichText::new("Selecione os aplicativos desejados para instalação silenciosa.")
+                .small()
+                .color(p.text_secondary),
+        );
+        ui.add_space(10.0);
+
+        if !self.winget_available {
+            let installing_winget = self.winget_install_rx.is_some();
+            egui::Frame::none()
+                .fill(p.bg_card)
+                .stroke(Stroke::new(1.0_f32, p.status_err))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(p.status_err, "●");
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Winget não detectado neste sistema")
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new("O winget é necessário para instalar aplicativos automaticamente.")
+                                    .small()
+                                    .color(p.text_secondary),
+                            );
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if installing_winget {
+                                "Instalando Winget..."
+                            } else {
+                                "Instalar Winget"
+                            };
+                            if Self::primary_button(ui, p, label, !installing_winget).clicked() {
+                                self.status_is_error = false;
+                                self.status_message =
+                                    Some("Baixando e instalando o winget...".to_string());
+                                self.winget_install_rx = Some(start_winget_install());
+                            }
+                        });
+                    });
+                });
+            ui.add_space(10.0);
+        }
+
+        self.render_program_category_card(ui, "Navegadores", ProgramCategory::Browsers);
+        self.render_program_category_card(
+            ui,
+            "Utilitários e Produtividade",
+            ProgramCategory::UtilitiesAndProductivity,
+        );
+    }
+
+    fn render_program_category_card(
         &mut self,
         ui: &mut egui::Ui,
         heading: &str,
         category: ProgramCategory,
     ) {
+        let p = self.theme_mode.palette();
         let is_installing = self.install_rx.is_some();
-
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(heading).strong().size(15.0));
-        ui.separator();
-
-        for item in self
+        let indices: Vec<usize> = self
             .programs
-            .iter_mut()
-            .filter(|p| p.entry.category == category)
-        {
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    !is_installing,
-                    egui::Checkbox::new(&mut item.selected, item.entry.name),
-                );
-
-                ui.label(
-                    egui::RichText::new(format!("({})", item.entry.winget_id))
-                        .small()
-                        .color(egui::Color32::GRAY),
-                );
-
-                match &item.state {
-                    ProgramInstallState::Idle => {}
-                    ProgramInstallState::Installing => {
-                        ui.spinner();
-                        ui.label(
-                            egui::RichText::new("Instalando...")
-                                .small()
-                                .color(egui::Color32::from_rgb(100, 180, 255)),
-                        );
-                    }
-                    ProgramInstallState::Installed => {
-                        ui.label(
-                            egui::RichText::new("Instalado")
-                                .small()
-                                .color(egui::Color32::from_rgb(110, 210, 130)),
-                        );
-                    }
-                    ProgramInstallState::Failed(err) => {
-                        ui.label(
-                            egui::RichText::new(format!("Erro: {err}"))
-                                .small()
-                                .color(egui::Color32::from_rgb(240, 100, 100)),
-                        );
-                    }
-                }
-            });
-
-            ui.indent(item.entry.winget_id, |ui| {
-                ui.label(
-                    egui::RichText::new(item.entry.description)
-                        .small()
-                        .color(egui::Color32::GRAY),
-                );
-            });
-            ui.add_space(4.0);
-        }
-    }
-
-    /// Conta quantos checkboxes possuem alterações pendentes em relação ao estado inicial.
-    fn pending_changes_count(&self) -> usize {
-        self.items
             .iter()
-            .filter(|item| item.checked != item.initial_state)
-            .count()
-    }
+            .enumerate()
+            .filter_map(|(idx, item)| (item.entry.category == category).then_some(idx))
+            .collect();
 
-    /// Renderiza um grupo de otimizações pertencente a um escopo específico.
-    fn render_scope_section(&mut self, ui: &mut egui::Ui, heading: &str, scope: OptimizationScope) {
-        let has_items = self.items.iter().any(|i| i.scope == scope);
-        if !has_items {
+        if indices.is_empty() {
             return;
         }
 
-        ui.add_space(6.0);
-        ui.heading(heading);
-        ui.separator();
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new(heading).strong().size(14.5).color(p.text_primary));
+                ui.add_space(10.0);
 
-        for item in self.items.iter_mut().filter(|i| i.scope == scope) {
-            ui.horizontal(|ui| {
-                let changed = item.checked != item.initial_state;
-                let label = if changed {
-                    format!("{} *", item.title)
-                } else {
-                    item.title.to_string()
-                };
+                let cols = if ui.available_width() < 520.0 { 1 } else { 2 };
 
-                ui.checkbox(&mut item.checked, label);
+                for row in indices.chunks(cols) {
+                    ui.columns(cols, |columns| {
+                        for (col_idx, &prog_idx) in row.iter().enumerate() {
+                            let col_ui = &mut columns[col_idx];
+                            let item = &mut self.programs[prog_idx];
+                            let fill = if item.selected {
+                                p.selected_tint
+                            } else {
+                                p.bg_input
+                            };
+                            let border = if item.selected { p.accent } else { p.border };
+
+                            egui::Frame::none()
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(Margin::same(10.0))
+                                .show(col_ui, |ui| {
+                                    ui.set_min_height(62.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_enabled(
+                                            !is_installing,
+                                            egui::Checkbox::new(&mut item.selected, ""),
+                                        );
+
+                                        if let Some(tex) =
+                                            self.program_icons.get(item.entry.winget_id)
+                                        {
+                                            ui.image(egui::load::SizedTexture::new(
+                                                tex.id(),
+                                                Vec2::splat(24.0),
+                                            ));
+                                        }
+
+                                        if ui
+                                            .add(
+                                                Label::new(
+                                                    RichText::new(item.entry.name)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .clicked()
+                                            && !is_installing
+                                        {
+                                            item.selected = !item.selected;
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                Self::info_tooltip_badge(
+                                                    ui,
+                                                    p,
+                                                    &format!("winget ID: {}", item.entry.winget_id),
+                                                );
+
+                                                match &item.state {
+                                                    ProgramInstallState::Idle => {}
+                                                    ProgramInstallState::Installing => {
+                                                        ui.spinner();
+                                                    }
+                                                    ProgramInstallState::Installed => {
+                                                        ui.label(
+                                                            RichText::new("Instalado")
+                                                                .small()
+                                                                .color(p.status_ok),
+                                                        );
+                                                    }
+                                                    ProgramInstallState::Failed(err) => {
+                                                        ui.label(
+                                                            RichText::new("Erro")
+                                                                .small()
+                                                                .color(p.status_err),
+                                                        )
+                                                        .on_hover_text(err);
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(item.entry.description)
+                                                .small()
+                                                .color(p.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
             });
-            ui.indent(item.title, |ui| {
-                ui.label(
-                    egui::RichText::new(item.description)
-                        .small()
-                        .color(egui::Color32::GRAY),
-                );
-            });
-            ui.add_space(4.0);
-        }
+        ui.add_space(12.0);
     }
-}
 
-impl eframe::App for IryonApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_install_events(ctx);
+    fn render_footer(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let p = self.theme_mode.palette();
 
-        egui::TopBottomPanel::top("header_panel").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading("Iryon Setup");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("SO: {}", self.os_version.display_name()))
-                            .strong()
-                            .color(egui::Color32::from_rgb(100, 180, 255)),
-                    );
-                });
-            });
+        ui.horizontal(|ui| {
+            let (dot_color, status_text) = if let Some(msg) = &self.status_message {
+                (
+                    if self.status_is_error {
+                        p.status_err
+                    } else {
+                        p.status_ok
+                    },
+                    msg.clone(),
+                )
+            } else {
+                match self.active_tab {
+                    ActiveTab::Optimizations => (
+                        p.status_ok,
+                        format!(
+                            "Pronto • {} otimizações selecionadas",
+                            self.selected_optimizations_count()
+                        ),
+                    ),
+                    ActiveTab::OemInfo => (p.text_secondary, "Pronto para editar OEM".to_string()),
+                    ActiveTab::Programs => {
+                        let count = self.programs.iter().filter(|pr| pr.selected).count();
+                        (p.status_ok, format!("{count} programas selecionados"))
+                    }
+                }
+            };
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    ActiveTab::Optimizations,
-                    "Otimizações do Sistema",
-                );
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    ActiveTab::OemInfo,
-                    "Informações OEM",
-                );
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    ActiveTab::Programs,
-                    "Programas Essenciais",
-                );
-            });
-            ui.add_space(4.0);
-        });
+            ui.colored_label(dot_color, "●");
+            ui.add(Label::new(RichText::new(status_text).small().color(p.text_secondary)).truncate());
 
-        egui::TopBottomPanel::bottom("footer_panel").show(ctx, |ui| {
-            ui.add_space(6.0);
-
-            if let Some(msg) = &self.status_message {
-                let color = if self.status_is_error {
-                    egui::Color32::from_rgb(240, 100, 100)
-                } else {
-                    egui::Color32::from_rgb(110, 210, 130)
-                };
-                ui.label(egui::RichText::new(msg).color(color));
-                ui.add_space(4.0);
-            }
-
-            match self.active_tab {
-                ActiveTab::Optimizations => {
-                    ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match self.active_tab {
+                    ActiveTab::Optimizations => {
                         let pending = self.pending_changes_count();
-                        let btn_text = if pending > 0 {
+                        let save_text = if pending > 0 {
                             format!("Salvar / Aplicar Alterações ({pending})")
                         } else {
                             "Salvar / Aplicar Alterações".to_string()
                         };
 
-                        if ui.button(btn_text).clicked() {
+                        if Self::primary_button(ui, p, &save_text, true).clicked() {
                             let summary = apply_pending_changes(&mut self.items);
                             if summary.errors.is_empty() {
-                                self.status_is_error = false;
                                 if summary.applied_count == 0 {
-                                    self.status_message =
-                                        Some("Nenhuma alteração pendente para aplicar.".to_string());
+                                    self.show_success_modal(
+                                        "Nenhuma alteração pendente",
+                                        "Todas as opções selecionadas já correspondem ao estado atual do Windows.",
+                                        None,
+                                        false,
+                                    );
                                 } else {
                                     self.needs_explorer_restart |= summary.needs_explorer_restart;
-                                    let restart_hint = if self.needs_explorer_restart {
-                                        " Recomenda-se reiniciar o Explorer ou o sistema."
+                                    let solution = if self.needs_explorer_restart {
+                                        Some("Algumas alterações visuais exigem reiniciar o Windows Explorer para entrar em vigor.".to_string())
                                     } else {
-                                        ""
+                                        None
                                     };
-                                    self.status_message = Some(format!(
-                                        "{} alteração(ões) aplicada(s) com sucesso.{restart_hint}",
-                                        summary.applied_count
-                                    ));
+                                    self.show_success_modal(
+                                        "Otimizações aplicadas",
+                                        format!(
+                                            "{} alteração(ões) aplicada(s) com sucesso.",
+                                            summary.applied_count
+                                        ),
+                                        solution,
+                                        self.needs_explorer_restart,
+                                    );
                                 }
                             } else {
-                                self.status_is_error = true;
-                                self.status_message = Some(format!(
-                                    "Aplicado(s): {}. Erros: {}",
-                                    summary.applied_count,
-                                    summary.errors.join(" | ")
-                                ));
+                                let err_text = summary.errors.join("\n");
+                                let sol = Self::suggest_solution(&err_text);
+                                self.show_error_modal(
+                                    "Erro ao aplicar otimizações",
+                                    format!(
+                                        "Aplicado(s): {}. Falhas:\n{err_text}",
+                                        summary.applied_count
+                                    ),
+                                    Some(sol),
+                                    false,
+                                );
                             }
                         }
 
-                        if self.needs_explorer_restart && ui.button("Reiniciar Explorer").clicked() {
+                        if Self::secondary_button(ui, p, "Recarregar Estado", true).clicked() {
+                            self.items = load_optimizations_for_os(self.os_version);
+                            self.status_is_error = false;
+                            self.status_message =
+                                Some("Estado do Registro e pacotes recarregado.".to_string());
+                        }
+
+                        if self.needs_explorer_restart
+                            && Self::secondary_button(ui, p, "Reiniciar Explorer", true).clicked()
+                        {
                             let _ = run_powershell(
                                 "Stop-Process -Name explorer -Force; Start-Process explorer.exe",
                             );
                             self.needs_explorer_restart = false;
-                            self.status_is_error = false;
-                            self.status_message =
-                                Some("Windows Explorer reiniciado com sucesso.".to_string());
+                            self.show_success_modal(
+                                "Explorer reiniciado",
+                                "O Windows Explorer foi reiniciado com sucesso.",
+                                None,
+                                false,
+                            );
                         }
+                    }
+                    ActiveTab::OemInfo => {
+                        if Self::primary_button(ui, p, "Salvar Informações OEM", true).clicked() {
+                            self.oem_info.support_phone =
+                                format_br_phone(&self.oem_info.support_phone);
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Recarregar Estado").clicked() {
-                                self.items = load_optimizations_for_os(self.os_version);
-                                self.status_is_error = false;
-                                self.status_message =
-                                    Some("Estado do Registro e pacotes recarregado.".to_string());
-                            }
-                        });
-                    });
-                }
-                ActiveTab::OemInfo => {
-                    ui.horizontal(|ui| {
-                        if ui.button("Salvar Informações OEM").clicked() {
-                            // Se o usuário colou manualmente um caminho PNG/JPG, converte antes de salvar
                             let trimmed_logo = self.oem_info.logo.trim().to_string();
                             let lower = trimmed_logo.to_lowercase();
                             let mut logo_err: Option<String> = None;
@@ -361,266 +1265,312 @@ impl eframe::App for IryonApp {
                                 || lower.ends_with(".jpg")
                                 || lower.ends_with(".jpeg")
                             {
-                                match convert_and_install_logo(std::path::Path::new(&trimmed_logo)) {
-                                    Ok(dest_path) => self.oem_info.logo = dest_path,
+                                match convert_and_install_logo(Path::new(&trimmed_logo)) {
+                                    Ok(dest_path) => {
+                                        self.oem_info.logo = dest_path;
+                                        self.sync_oem_preview_texture(ctx, true);
+                                    }
                                     Err(err) => logo_err = Some(err),
                                 }
                             }
 
                             if let Some(err) = logo_err {
-                                self.status_is_error = true;
-                                self.status_message = Some(err);
+                                let sol = Self::suggest_solution(&err);
+                                self.show_error_modal("Erro ao converter logo", err, Some(sol), false);
                             } else {
                                 match self.oem_info.save_to_registry() {
                                     Ok(()) => {
-                                        self.status_is_error = false;
-                                        self.status_message = Some(
-                                            "Informações OEM gravadas no Registro com sucesso."
-                                                .to_string(),
+                                        self.show_success_modal(
+                                            "Informações OEM salvas",
+                                            "As informações OEM foram gravadas no Registro do Windows com sucesso.",
+                                            None,
+                                            false,
                                         );
                                     }
                                     Err(err) => {
-                                        self.status_is_error = true;
-                                        self.status_message = Some(err);
+                                        let sol = Self::suggest_solution(&err);
+                                        self.show_error_modal("Erro ao salvar OEM", err, Some(sol), false);
                                     }
                                 }
                             }
                         }
 
-                        if ui.button("Preencher Padrão Iryon").clicked() {
-                            self.oem_info = OemInfo::default();
+                        if Self::secondary_button(ui, p, "Recarregar", true).clicked() {
+                            self.oem_info = OemInfo::load_from_registry();
+                            self.sync_oem_preview_texture(ctx, true);
                             self.status_is_error = false;
-                            self.status_message = Some(
-                                "Campos preenchidos com o padrão Iryon. Clique em Salvar para aplicar."
-                                    .to_string(),
-                            );
+                            self.status_message =
+                                Some("Informações OEM recarregadas do Registro.".to_string());
                         }
 
-                        if ui.button("Limpar / Remover").clicked() {
+                        if Self::secondary_button(ui, p, "Limpar / Remover", true).clicked() {
                             match self.oem_info.clear_from_registry() {
                                 Ok(()) => {
-                                    self.status_is_error = false;
-                                    self.status_message = Some(
-                                        "Chaves OEM removidas do Registro.".to_string(),
+                                    self.sync_oem_preview_texture(ctx, true);
+                                    self.show_success_modal(
+                                        "Informações OEM removidas",
+                                        "Todas as chaves OEM foram removidas do Registro.",
+                                        None,
+                                        false,
                                     );
                                 }
                                 Err(err) => {
-                                    self.status_is_error = true;
-                                    self.status_message = Some(err);
+                                    let sol = Self::suggest_solution(&err);
+                                    self.show_error_modal("Erro ao remover OEM", err, Some(sol), false);
                                 }
                             }
                         }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Recarregar").clicked() {
-                                self.oem_info = OemInfo::load_from_registry();
-                                self.status_is_error = false;
-                                self.status_message =
-                                    Some("Informações OEM recarregadas do Registro.".to_string());
-                            }
-                        });
-                    });
-                }
-                ActiveTab::Programs => {
-                    let is_installing = self.install_rx.is_some();
-                    let selected_count = self.programs.iter().filter(|p| p.selected).count();
+                        if Self::secondary_button(ui, p, "Preencher Padrão Iryon", true).clicked()
+                        {
+                            self.oem_info = OemInfo::default();
+                            self.sync_oem_preview_texture(ctx, true);
+                            self.status_is_error = false;
+                            self.status_message = Some(
+                                "Padrão Iryon preenchido. Clique em Salvar para aplicar."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    ActiveTab::Programs => {
+                        let is_installing =
+                            self.install_rx.is_some() || self.winget_install_rx.is_some();
+                        let selected_count = self.programs.iter().filter(|pr| pr.selected).count();
 
-                    ui.horizontal(|ui| {
-                        let btn_text = if is_installing {
+                        let install_text = if self.winget_install_rx.is_some() {
+                            "Instalando Winget...".to_string()
+                        } else if self.install_rx.is_some() {
                             "Instalando...".to_string()
-                        } else if selected_count > 0 {
-                            format!("Instalar Selecionados ({selected_count})")
                         } else {
-                            "Instalar Selecionados".to_string()
+                            format!("Instalar Selecionados ({selected_count})")
                         };
 
-                        if ui
-                            .add_enabled(
-                                !is_installing && selected_count > 0,
-                                egui::Button::new(btn_text),
-                            )
-                            .clicked()
+                        if Self::primary_button(
+                            ui,
+                            p,
+                            &install_text,
+                            !is_installing && selected_count > 0,
+                        )
+                        .clicked()
                         {
-                            if !is_winget_available() {
-                                self.status_is_error = true;
-                                self.status_message = Some(
-                                    "winget.exe não encontrado. Instale o 'Instalador de Aplicativo' na Microsoft Store."
-                                        .to_string(),
+                            self.winget_available = is_winget_available();
+                            if !self.winget_available {
+                                self.show_error_modal(
+                                    "Winget não encontrado",
+                                    "O gerenciador de pacotes winget.exe não está instalado ou não está disponível no PATH.",
+                                    Some("Clique em \"Instalar Winget\" abaixo para baixar e registrar automaticamente o Instalador de Aplicativo oficial da Microsoft.".to_string()),
+                                    true,
                                 );
                             } else {
                                 let entries: Vec<_> = self
                                     .programs
                                     .iter()
-                                    .filter(|p| p.selected)
-                                    .map(|p| p.entry)
+                                    .filter(|pr| pr.selected)
+                                    .map(|pr| pr.entry)
                                     .collect();
                                 self.install_rx = Some(start_batch_install(entries));
                             }
                         }
 
-                        if ui
-                            .add_enabled(!is_installing, egui::Button::new("Selecionar Todos"))
+                        if Self::secondary_button(ui, p, "Selecionar Todos", !is_installing)
                             .clicked()
                         {
-                            for p in &mut self.programs {
-                                p.selected = true;
+                            for pr in &mut self.programs {
+                                pr.selected = true;
                             }
                         }
 
-                        if ui
-                            .add_enabled(!is_installing, egui::Button::new("Limpar Seleção"))
+                        if Self::secondary_button(ui, p, "Limpar Seleção", !is_installing)
                             .clicked()
                         {
-                            for p in &mut self.programs {
-                                p.selected = false;
+                            for pr in &mut self.programs {
+                                pr.selected = false;
                             }
                         }
-                    });
-                }
-            }
-            ui.add_space(6.0);
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
-                ActiveTab::Optimizations => {
-                    self.render_scope_section(
-                        ui,
-                        "Otimizações Comuns (Windows 10 e 11)",
-                        OptimizationScope::Common,
-                    );
-
-                    if self.os_version.is_win10() {
-                        self.render_scope_section(
-                            ui,
-                            "Exclusivos do Windows 10",
-                            OptimizationScope::Windows10,
-                        );
                     }
-
-                    if self.os_version.is_win11() {
-                        self.render_scope_section(
-                            ui,
-                            "Exclusivos do Windows 11",
-                            OptimizationScope::Windows11,
-                        );
-                    }
-                }
-                ActiveTab::OemInfo => {
-                    ui.add_space(6.0);
-                    ui.heading("Informações do Sistema (OEMInformation)");
-                    ui.label(
-                        egui::RichText::new(
-                            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation",
-                        )
-                        .small()
-                        .color(egui::Color32::GRAY),
-                    );
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    let defaults = OemInfo::default();
-                    egui::Grid::new("oem_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 10.0])
-                        .show(ui, |ui| {
-                            ui.label("Fabricante (Manufacturer):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.oem_info.manufacturer)
-                                    .desired_width(380.0)
-                                    .hint_text(&defaults.manufacturer),
-                            );
-                            ui.end_row();
-
-                            ui.label("Modelo (Model):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.oem_info.model)
-                                    .desired_width(380.0)
-                                    .hint_text(&defaults.model),
-                            );
-                            ui.end_row();
-
-                            ui.label("Telefone (SupportPhone):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.oem_info.support_phone)
-                                    .desired_width(380.0)
-                                    .hint_text(&defaults.support_phone),
-                            );
-                            ui.end_row();
-
-                            ui.label("Horário (SupportHours):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.oem_info.support_hours)
-                                    .desired_width(380.0)
-                                    .hint_text(&defaults.support_hours),
-                            );
-                            ui.end_row();
-
-                            ui.label("Site (SupportURL):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.oem_info.support_url)
-                                    .desired_width(380.0)
-                                    .hint_text(&defaults.support_url),
-                            );
-                            ui.end_row();
-
-                            ui.label("Logo (.bmp) (Logo):");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.oem_info.logo)
-                                        .desired_width(245.0)
-                                        .hint_text(&defaults.logo),
-                                );
-                                if ui.button("Selecionar PNG/JPG...").clicked() {
-                                    if let Some(path) = pick_logo_image_file() {
-                                        match convert_and_install_logo(&path) {
-                                            Ok(dest_path) => {
-                                                self.oem_info.logo = dest_path;
-                                                self.status_is_error = false;
-                                                self.status_message = Some(
-                                                    "Logo convertido para BMP 120×120 em C:\\Windows\\System32\\oemlogo.bmp. Clique em Salvar para gravar no Registro."
-                                                        .to_string(),
-                                                );
-                                            }
-                                            Err(err) => {
-                                                self.status_is_error = true;
-                                                self.status_message = Some(err);
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                        });
-
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Dica: selecione um PNG/JPG para conversão automática para BMP 120×120. Campos em branco são removidos do Registro.",
-                        )
-                        .small()
-                        .color(egui::Color32::GRAY),
-                    );
-                }
-                ActiveTab::Programs => {
-                    ui.add_space(6.0);
-                    ui.heading("Instalação de Programas Essenciais (winget)");
-                    ui.label(
-                        egui::RichText::new(
-                            "Selecione os aplicativos desejados para instalação silenciosa via winget.",
-                        )
-                        .small()
-                        .color(egui::Color32::GRAY),
-                    );
-
-                    self.render_program_category(ui, "Navegadores", ProgramCategory::Browsers);
-                    self.render_program_category(
-                        ui,
-                        "Utilitários e Produtividade",
-                        ProgramCategory::UtilitiesAndProductivity,
-                    );
                 }
             });
         });
+    }
+}
+
+impl eframe::App for IryonApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_theme_and_textures(ctx);
+        self.poll_install_events(ctx);
+
+        let p = self.theme_mode.palette();
+
+        egui::TopBottomPanel::top("header_panel")
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_main)
+                    .inner_margin(Margin::symmetric(18.0, 12.0)),
+            )
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                self.render_header(ui);
+            });
+
+        egui::TopBottomPanel::bottom("footer_panel")
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_main)
+                    .inner_margin(Margin::symmetric(18.0, 12.0)),
+            )
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                self.render_footer(ctx, ui);
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_main)
+                    .inner_margin(Margin::symmetric(18.0, 14.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.active_tab {
+                        ActiveTab::Optimizations => self.render_optimizations_tab(ui),
+                        ActiveTab::OemInfo => self.render_oem_tab(ctx, ui),
+                        ActiveTab::Programs => self.render_programs_tab(ui),
+                    });
+            });
+
+        self.render_feedback_modal(ctx);
+    }
+}
+
+impl IryonApp {
+    /// Renderiza o modal centralizado de feedback (sucesso/erro + possível solução).
+    fn render_feedback_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = self.feedback_modal.clone() else {
+            return;
+        };
+
+        let p = self.theme_mode.palette();
+        let mut close_modal = false;
+        let mut trigger_restart_explorer = false;
+        let mut trigger_install_winget = false;
+
+        egui::Area::new(egui::Id::new("modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ctx, |ui| {
+                let rect = ctx.screen_rect();
+                ui.allocate_rect(rect, egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                );
+            });
+
+        egui::Window::new("feedback_modal_win")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(440.0, 0.0))
+            .order(egui::Order::Foreground)
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(
+                        1.5_f32,
+                        if modal.is_error {
+                            p.status_err
+                        } else {
+                            p.accent
+                        },
+                    ))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(18.0)),
+            )
+            .show(ctx, |ui| {
+                let badge_color = if modal.is_error {
+                    p.status_err
+                } else {
+                    p.status_ok
+                };
+
+                ui.horizontal(|ui| {
+                    ui.colored_label(badge_color, "●");
+                    ui.label(
+                        RichText::new(&modal.title)
+                            .strong()
+                            .size(16.0)
+                            .color(p.text_primary),
+                    );
+                });
+
+                ui.add_space(10.0);
+                ui.add(
+                    Label::new(RichText::new(&modal.message).color(p.text_primary)).wrap(),
+                );
+
+                if let Some(solution) = &modal.solution {
+                    ui.add_space(12.0);
+                    egui::Frame::none()
+                        .fill(p.bg_input)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Possível solução:")
+                                    .small()
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.add_space(3.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(solution)
+                                        .small()
+                                        .color(p.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if Self::primary_button(ui, p, "Fechar", true).clicked() {
+                        close_modal = true;
+                    }
+                    if modal.offer_restart_explorer
+                        && Self::secondary_button(ui, p, "Reiniciar Explorer Agora", true)
+                            .clicked()
+                    {
+                        trigger_restart_explorer = true;
+                        close_modal = true;
+                    }
+                    if modal.offer_install_winget
+                        && Self::secondary_button(ui, p, "Instalar Winget", true).clicked()
+                    {
+                        trigger_install_winget = true;
+                        close_modal = true;
+                    }
+                });
+            });
+
+        if close_modal {
+            self.feedback_modal = None;
+        }
+        if trigger_restart_explorer {
+            let _ = run_powershell("Stop-Process -Name explorer -Force; Start-Process explorer.exe");
+            self.needs_explorer_restart = false;
+            self.status_is_error = false;
+            self.status_message = Some("Windows Explorer reiniciado com sucesso.".to_string());
+        }
+        if trigger_install_winget {
+            self.status_is_error = false;
+            self.status_message = Some("Baixando e instalando o winget...".to_string());
+            self.winget_install_rx = Some(start_winget_install());
+        }
     }
 }

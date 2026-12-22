@@ -4,12 +4,13 @@
 //! valida a versão do sistema operacional logo na inicialização e inicia a
 //! interface gráfica nativa (`eframe`/`egui`).
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod gui;
 mod oem;
 mod optimizations;
 mod os;
+mod program_icons;
 mod programs;
 mod system;
 
@@ -28,8 +29,8 @@ fn main() {
 
     // 2. Configura janela nativa leve, centralizada e com ícone da aplicação
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([660.0, 540.0])
-        .with_min_inner_size([560.0, 440.0])
+        .with_inner_size([860.0, 620.0])
+        .with_min_inner_size([720.0, 520.0])
         .with_title("Iryon Setup - Otimizador Windows 10/11");
 
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
