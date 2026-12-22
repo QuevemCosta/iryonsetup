@@ -86,3 +86,22 @@ pub fn write_binary(
     };
     key.set_raw_value(value_name, &reg_val)
 }
+
+/// Lista todos os pares `(nome, valor_string)` de uma subchave do Registro.
+pub fn list_string_values(root: RegRoot, subkey: &str) -> Vec<(String, String)> {
+    let Ok(key) = root.open_predef().open_subkey_with_flags(subkey, KEY_READ) else {
+        return Vec::new();
+    };
+
+    key.enum_values()
+        .filter_map(|res| {
+            let (name, val) = res.ok()?;
+            let text = String::from_utf8_lossy(&val.bytes)
+                .trim_end_matches('\0')
+                .to_string();
+            // RegValue string no Windows é UTF-16LE quando lido cru; usa get_value para precisão
+            let parsed = key.get_value::<String, _>(&name).unwrap_or(text);
+            Some((name, parsed))
+        })
+        .collect()
+}

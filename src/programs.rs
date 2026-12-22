@@ -5,6 +5,7 @@
 //! abaixo, informando o identificador exato do pacote no `winget` (`winget search`).
 //! A interface gráfica gera os checkboxes automaticamente a partir desta lista.
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -123,9 +124,23 @@ pub enum InstallProgressEvent {
     },
 }
 
+/// Localiza o executável `winget.exe` no `PATH` ou na pasta `WindowsApps` do usuário.
+fn find_winget_exe() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("winget.exe");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from("winget.exe")
+}
+
 /// Verifica se o executável `winget.exe` está disponível no sistema.
 pub fn is_winget_available() -> bool {
-    let mut cmd = Command::new("winget.exe");
+    let mut cmd = Command::new(find_winget_exe());
     cmd.arg("--version");
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -133,21 +148,40 @@ pub fn is_winget_available() -> bool {
     matches!(cmd.output(), Ok(out) if out.status.success())
 }
 
-/// Tenta instalar ou restaurar o `winget` (Microsoft.DesktopAppInstaller) via PowerShell
-/// em segundo plano, retornando um `Receiver<Result<(), String>>`.
+/// Tenta instalar ou restaurar o `winget` (Microsoft.DesktopAppInstaller + dependências)
+/// via PowerShell em segundo plano, retornando um `Receiver<Result<(), String>>`.
 pub fn start_winget_install() -> Receiver<Result<(), String>> {
     let (tx, rx) = mpsc::channel();
 
     thread::spawn(move || {
         let script = r#"
             $ErrorActionPreference = 'Stop'
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
             try {
                 Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction Stop
             } catch {
-                $bundle = Join-Path $env:TEMP 'Microsoft.DesktopAppInstaller.msixbundle'
+                $tmp = Join-Path $env:TEMP 'IryonWingetSetup'
+                New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+                $vclibs = Join-Path $tmp 'Microsoft.VCLibs.x64.14.00.Desktop.appx'
+                $xaml   = Join-Path $tmp 'Microsoft.UI.Xaml.2.8.x64.appx'
+                $bundle = Join-Path $tmp 'Microsoft.DesktopAppInstaller.msixbundle'
+
+                try {
+                    Invoke-WebRequest -Uri 'https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx' -OutFile $vclibs -UseBasicParsing
+                    Add-AppxPackage -Path $vclibs -ErrorAction SilentlyContinue
+                } catch {}
+
+                try {
+                    Invoke-WebRequest -Uri 'https://github.com/microsoft/microsoft-ui-xaml/releases/download/v2.8.6/Microsoft.UI.Xaml.2.8.x64.appx' -OutFile $xaml -UseBasicParsing
+                    Add-AppxPackage -Path $xaml -ErrorAction SilentlyContinue
+                } catch {}
+
                 Invoke-WebRequest -Uri 'https://aka.ms/getwinget' -OutFile $bundle -UseBasicParsing
-                Add-AppxPackage -Path $bundle
-                Remove-Item -Path $bundle -Force -ErrorAction SilentlyContinue
+                Add-AppxPackage -Path $bundle -ForceApplicationShutdown -ErrorAction Stop
+
+                Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
             }
         "#;
 
@@ -164,11 +198,22 @@ pub fn start_winget_install() -> Receiver<Result<(), String>> {
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         let res = match cmd.output() {
-            Ok(out) if out.status.success() && is_winget_available() => Ok(()),
+            Ok(out) if out.status.success() => {
+                if is_winget_available() {
+                    Ok(())
+                } else {
+                    Err("O pacote foi instalado, mas o winget.exe ainda não foi registrado no WindowsApps. Reinicie o aplicativo ou faça logoff.".to_string())
+                }
+            }
             Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                Err(if stderr.is_empty() { stdout } else { stderr })
+                let stderr = String::from_utf8_lossy(&output_or_empty(&out.stderr)).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output_or_empty(&out.stdout)).trim().to_string();
+                let detail = if stderr.is_empty() { stdout } else { stderr };
+                Err(if detail.is_empty() {
+                    format!("Falha no PowerShell (código {:?}).", out.status.code())
+                } else {
+                    detail
+                })
             }
             Err(e) => Err(format!("Falha ao iniciar powershell.exe: {e}")),
         };
@@ -179,9 +224,13 @@ pub fn start_winget_install() -> Receiver<Result<(), String>> {
     rx
 }
 
+fn output_or_empty(bytes: &[u8]) -> &[u8] {
+    bytes
+}
+
 /// Instala silenciosamente um único pacote usando `winget.exe` diretamente.
 pub fn install_program_via_winget(winget_id: &str) -> Result<(), String> {
-    let mut cmd = Command::new("winget.exe");
+    let mut cmd = Command::new(find_winget_exe());
     cmd.args([
         "install",
         "--id",

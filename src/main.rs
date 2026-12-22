@@ -12,6 +12,7 @@ mod optimizations;
 mod os;
 mod program_icons;
 mod programs;
+mod startup;
 mod system;
 
 use gui::IryonApp;

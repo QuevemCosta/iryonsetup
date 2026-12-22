@@ -21,6 +21,7 @@ use crate::programs::{
     is_winget_available, load_essential_programs, start_batch_install, start_winget_install,
     InstallProgressEvent, ProgramCategory, ProgramInstallState, ProgramItem,
 };
+use crate::startup::{apply_startup_changes, load_startup_items, StartupItem};
 use crate::system::powershell::run_powershell;
 use crate::system::registry::{read_string, write_string, RegRoot};
 
@@ -120,6 +121,7 @@ struct ThemePalette {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Optimizations,
+    Startup,
     OemInfo,
     Programs,
 }
@@ -139,6 +141,7 @@ struct FeedbackModal {
 pub struct IryonApp {
     os_version: WindowsVersion,
     items: Vec<OptimizationItem>,
+    startup_items: Vec<StartupItem>,
     oem_info: OemInfo,
     programs: Vec<ProgramItem>,
     install_rx: Option<Receiver<InstallProgressEvent>>,
@@ -162,6 +165,7 @@ impl IryonApp {
     /// e pacotes instalados para preencher os checkboxes e campos OEM corretamente.
     pub fn new(os_version: WindowsVersion) -> Self {
         let items = load_optimizations_for_os(os_version);
+        let startup_items = load_startup_items();
         let oem_info = OemInfo::load_from_registry();
         let programs = load_essential_programs();
         let theme_mode = ThemeMode::load();
@@ -169,6 +173,7 @@ impl IryonApp {
         Self {
             os_version,
             items,
+            startup_items,
             oem_info,
             programs,
             install_rx: None,
@@ -231,15 +236,17 @@ impl IryonApp {
     fn suggest_solution(err: &str) -> String {
         let lower = err.to_lowercase();
         if lower.contains("acesso negado") || lower.contains("access is denied") || lower.contains("os error 5") {
-            "Execute o Iryon Setup como Administrador (clique direito -> Executar como administrador) e verifique se o antivírus não está bloqueando o Registro.".to_string()
-        } else if lower.contains("winget") {
-            "Clique em \"Instalar Winget\" ou instale o \"Instalador de Aplicativo\" pela Microsoft Store e tente novamente.".to_string()
+            "Verifique se o antivírus ou política do Windows não está bloqueando a gravação no Registro ou pasta do sistema.".to_string()
+        } else if lower.contains("0x80073cf3") || lower.contains("dependenc") || lower.contains("ui.xaml") || lower.contains("vclibs") {
+            "Falta uma dependência do App Installer (VCLibs / UI.Xaml). Tente novamente com internet ativa ou atualize o \"Instalador de Aplicativo\" pela Microsoft Store.".to_string()
+        } else if lower.contains("winget") || lower.contains("appinstaller") || lower.contains("desktopappinstaller") {
+            "Tente instalar novamente com conexão à internet ativa ou abra a Microsoft Store e instale/atualize o \"Instalador de Aplicativo\".".to_string()
         } else if lower.contains("network") || lower.contains("rede") || lower.contains("resolve") || lower.contains("http") || lower.contains("connection") {
             "Verifique sua conexão com a internet, proxy ou firewall e tente novamente.".to_string()
         } else if lower.contains("imagem") || lower.contains("bmp") || lower.contains("png") || lower.contains("jpg") {
             "Verifique se o arquivo de imagem existe, não está corrompido e está no formato PNG, JPG ou BMP.".to_string()
         } else {
-            "Verifique se o programa está sendo executado como Administrador, tente recarregar o estado e execute a operação novamente.".to_string()
+            "Tente recarregar o estado e repetir a operação. Se o problema persistir, verifique os detalhes da mensagem acima.".to_string()
         }
     }
 
@@ -591,6 +598,7 @@ impl IryonApp {
                 ui.horizontal(|ui| {
                     let tabs = [
                         (ActiveTab::Optimizations, "Otimizações do Sistema"),
+                        (ActiveTab::Startup, "Inicialização"),
                         (ActiveTab::OemInfo, "Informações OEM"),
                         (ActiveTab::Programs, "Programas Essenciais"),
                     ];
@@ -761,6 +769,144 @@ impl IryonApp {
                         });
 
                     if pos + 1 < indices.len() {
+                        ui.add_space(8.0);
+                    }
+                }
+            });
+        ui.add_space(12.0);
+    }
+
+    /// Aba: Aplicativos na Inicialização do Windows.
+    fn render_startup_tab(&mut self, ui: &mut egui::Ui) {
+        let p = self.theme_mode.palette();
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Aplicativos na Inicialização")
+                        .strong()
+                        .size(16.0)
+                        .color(p.text_primary),
+                );
+                ui.label(
+                    RichText::new(
+                        "Desmarque os aplicativos que não devem iniciar automaticamente com o Windows.",
+                    )
+                    .small()
+                    .color(p.text_secondary),
+                );
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if Self::secondary_button(ui, p, "Desativar Todos", true).clicked() {
+                    for item in &mut self.startup_items {
+                        item.enabled = false;
+                    }
+                    self.status_message = None;
+                }
+                if Self::secondary_button(ui, p, "Ativar Todos", true).clicked() {
+                    for item in &mut self.startup_items {
+                        item.enabled = true;
+                    }
+                    self.status_message = None;
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        if self.startup_items.is_empty() {
+            egui::Frame::none()
+                .fill(p.bg_card)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::same(18.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Nenhum aplicativo encontrado nas chaves de inicialização.")
+                            .color(p.text_secondary),
+                    );
+                });
+            return;
+        }
+
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                let len = self.startup_items.len();
+                for (pos, item) in self.startup_items.iter_mut().enumerate() {
+                    let changed = item.enabled != item.initial_enabled;
+                    let fill = if item.enabled {
+                        p.selected_tint
+                    } else {
+                        p.bg_input
+                    };
+                    let border = if item.enabled { p.accent } else { p.border };
+
+                    egui::Frame::none()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, border))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(12.0, 9.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut item.enabled, "");
+
+                                let text_budget = (ui.available_width() - 120.0).max(120.0);
+                                ui.allocate_ui(Vec2::new(text_budget, 0.0), |ui| {
+                                    ui.vertical(|ui| {
+                                        let title = if changed {
+                                            format!("{} *", item.name)
+                                        } else {
+                                            item.name.clone()
+                                        };
+                                        if ui
+                                            .add(
+                                                Label::new(
+                                                    RichText::new(title)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                )
+                                                .sense(egui::Sense::click())
+                                                .wrap(),
+                                            )
+                                            .clicked()
+                                        {
+                                            item.enabled = !item.enabled;
+                                        }
+                                        ui.label(
+                                            RichText::new(item.scope.label())
+                                                .small()
+                                                .color(p.text_secondary),
+                                        );
+                                    });
+                                });
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        Self::info_tooltip_badge(
+                                            ui,
+                                            p,
+                                            &format!("Comando: {}", item.command),
+                                        );
+                                        let (state_text, state_color) = if item.enabled {
+                                            ("Ativo", p.status_ok)
+                                        } else {
+                                            ("Desativado", p.text_secondary)
+                                        };
+                                        ui.label(
+                                            RichText::new(state_text).small().color(state_color),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+
+                    if pos + 1 < len {
                         ui.add_space(8.0);
                     }
                 }
@@ -1168,6 +1314,14 @@ impl IryonApp {
                             self.selected_optimizations_count()
                         ),
                     ),
+                    ActiveTab::Startup => {
+                        let active = self.startup_items.iter().filter(|s| s.enabled).count();
+                        let disabled = self.startup_items.len().saturating_sub(active);
+                        (
+                            p.status_ok,
+                            format!("{active} ativo(s) • {disabled} desativado(s)"),
+                        )
+                    }
                     ActiveTab::OemInfo => (p.text_secondary, "Pronto para editar OEM".to_string()),
                     ActiveTab::Programs => {
                         let count = self.programs.iter().filter(|pr| pr.selected).count();
@@ -1251,6 +1405,57 @@ impl IryonApp {
                                 None,
                                 false,
                             );
+                        }
+                    }
+                    ActiveTab::Startup => {
+                        let pending = self
+                            .startup_items
+                            .iter()
+                            .filter(|s| s.enabled != s.initial_enabled)
+                            .count();
+                        let save_text = if pending > 0 {
+                            format!("Salvar Alterações ({pending})")
+                        } else {
+                            "Salvar Alterações".to_string()
+                        };
+
+                        if Self::primary_button(ui, p, &save_text, true).clicked() {
+                            match apply_startup_changes(&mut self.startup_items) {
+                                Ok(0) => {
+                                    self.show_success_modal(
+                                        "Nenhuma alteração pendente",
+                                        "Todos os aplicativos já estão no estado configurado.",
+                                        None,
+                                        false,
+                                    );
+                                }
+                                Ok(count) => {
+                                    self.show_success_modal(
+                                        "Inicialização atualizada",
+                                        format!(
+                                            "{count} aplicativo(s) atualizado(s) na inicialização do Windows."
+                                        ),
+                                        None,
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    let sol = Self::suggest_solution(&err);
+                                    self.show_error_modal(
+                                        "Erro ao atualizar inicialização",
+                                        err,
+                                        Some(sol),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+
+                        if Self::secondary_button(ui, p, "Recarregar", true).clicked() {
+                            self.startup_items = load_startup_items();
+                            self.status_is_error = false;
+                            self.status_message =
+                                Some("Lista de inicialização recarregada.".to_string());
                         }
                     }
                     ActiveTab::OemInfo => {
@@ -1434,6 +1639,7 @@ impl eframe::App for IryonApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.active_tab {
                         ActiveTab::Optimizations => self.render_optimizations_tab(ui),
+                        ActiveTab::Startup => self.render_startup_tab(ui),
                         ActiveTab::OemInfo => self.render_oem_tab(ctx, ui),
                         ActiveTab::Programs => self.render_programs_tab(ui),
                     });
