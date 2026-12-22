@@ -1,0 +1,37 @@
+[package]
+name = "iryon-setup"
+version = "0.1.0"
+edition = "2021"
+description = "Iryon Setup - Utilitário nativo e leve para otimização pós-instalação do Windows 10 e Windows 11."
+authors = ["Iryon Setup"]
+
+# Otimizações de release para binário pequeno, rápido e portátil
+[profile.release]
+opt-level = "s"       # Otimiza para tamanho do executável sem sacrificar velocidade
+lto = true            # Link Time Optimization
+codegen-units = 1     # Melhor otimização global
+panic = "abort"       # Remove unwinding para reduzir tamanho
+strip = true          # Remove símbolos de debug
+
+[dependencies]
+# Interface gráfica leve e nativa (sem WebView), baseada em Immediate Mode GUI
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+
+# Acesso direto ao Registro do Windows (HKLM / HKCU)
+winreg = "0.52"
+
+# Conversão e redimensionamento de logos PNG/JPG para BMP (OEMInformation)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+
+# Chamadas nativas Win32 API (RtlGetVersion, MessageBoxW, GetOpenFileNameW)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+# Embute o ícone (.ico) e o manifesto Windows (requireAdministrator) no executável
+winresource = "0.1"
