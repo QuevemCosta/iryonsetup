@@ -14,8 +14,9 @@ panic = "abort"       # Remove unwinding para reduzir tamanho
 strip = true          # Remove símbolos de debug
 
 [dependencies]
-# Interface gráfica nativa sem OpenGL/WebView (usa wgpu/DirectX 12 no Windows, com fallback WARP)
-eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
+# Interface de terminal (TUI) leve e nativa, sem dependência de GPU ou drivers gráficos
+ratatui = "0.29"
+crossterm = "0.28"
 
 # Acesso direto ao Registro do Windows (HKLM / HKCU)
 winreg = "0.52"
