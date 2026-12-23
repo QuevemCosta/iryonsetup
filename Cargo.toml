@@ -14,8 +14,8 @@ panic = "abort"       # Remove unwinding para reduzir tamanho
 strip = true          # Remove símbolos de debug
 
 [dependencies]
-# Interface gráfica leve e nativa (sem WebView), baseada em Immediate Mode GUI
-eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+# Interface gráfica nativa sem OpenGL/WebView (usa wgpu/DirectX 12 no Windows, com fallback WARP)
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "default_fonts"] }
 
 # Acesso direto ao Registro do Windows (HKLM / HKCU)
 winreg = "0.52"

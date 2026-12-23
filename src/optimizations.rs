@@ -12,7 +12,8 @@ use crate::system::powershell::{
     is_any_appx_installed, remove_appx_packages, set_service_disabled,
 };
 use crate::system::registry::{
-    delete_value_if_exists, read_binary, read_dword, write_binary, write_dword, RegRoot,
+    delete_value_if_exists, read_binary, read_dword, read_string, write_binary, write_dword,
+    write_string, RegRoot,
 };
 
 /// Categoria visual para agrupar as otimizações na interface.
@@ -232,20 +233,50 @@ pub fn is_applied(id: OptimizationId) -> bool {
             ) == Some(0)
         }
         OptimizationId::OptimizeVisualEffects => {
-            let custom = read_dword(
-                RegRoot::Hkcu,
-                r"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects",
-                "VisualFXSetting",
-            ) == Some(3);
-            let thumbnails_on = read_dword(
-                RegRoot::Hkcu,
-                r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
-                "IconsOnly",
-            ) == Some(0);
-            let mask_ok = read_binary(RegRoot::Hkcu, r"Control Panel\Desktop", "UserPreferencesMask")
-                .map(|b| b.first().copied() == Some(VISUAL_FX_MASK[0]))
+            let vfx_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects";
+            let adv_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+            let dwm_key = r"Software\Microsoft\Windows\DWM";
+            let desktop_key = r"Control Panel\Desktop";
+            let metrics_key = r"Control Panel\Desktop\WindowMetrics";
+
+            let custom = read_dword(RegRoot::Hkcu, vfx_key, "VisualFXSetting") == Some(3);
+            let thumbnails_on = read_dword(RegRoot::Hkcu, adv_key, "IconsOnly") == Some(0);
+            let taskbar_anim_off =
+                read_dword(RegRoot::Hkcu, adv_key, "TaskbarAnimations") == Some(0);
+            let alpha_select_off =
+                read_dword(RegRoot::Hkcu, adv_key, "ListviewAlphaSelect") == Some(0);
+            let listview_shadow_off =
+                read_dword(RegRoot::Hkcu, adv_key, "ListviewShadow") == Some(0);
+            let aero_peek_off = read_dword(RegRoot::Hkcu, dwm_key, "EnableAeroPeek") == Some(0);
+            let save_thumbs_off =
+                read_dword(RegRoot::Hkcu, dwm_key, "AlwaysHibernateThumbnails") == Some(0);
+            let drag_full_off =
+                read_string(RegRoot::Hkcu, desktop_key, "DragFullWindows").as_deref() == Some("0");
+            let min_animate_off =
+                read_string(RegRoot::Hkcu, metrics_key, "MinAnimate").as_deref() == Some("0");
+            let font_smooth_on =
+                read_string(RegRoot::Hkcu, desktop_key, "FontSmoothing").as_deref() == Some("2");
+            let mask_ok = read_binary(RegRoot::Hkcu, desktop_key, "UserPreferencesMask")
+                .map(|b| {
+                    b.len() >= 4
+                        && (b[0] & 0x0E) == 0x04
+                        && (b[1] & 0x2C) == 0x00
+                        && (b[2] & 0x04) == 0x00
+                        && (b.get(4).copied().unwrap_or(0) & 0x02) == 0x00
+                })
                 .unwrap_or(false);
-            custom && thumbnails_on && mask_ok
+
+            custom
+                && thumbnails_on
+                && taskbar_anim_off
+                && alpha_select_off
+                && listview_shadow_off
+                && aero_peek_off
+                && save_thumbs_off
+                && drag_full_off
+                && min_animate_off
+                && font_smooth_on
+                && mask_ok
         }
         OptimizationId::Win10RemoveBloatware => !is_any_appx_installed(WIN10_BLOATWARE_APPX),
         OptimizationId::Win10DisableNewsAndInterests => {
@@ -318,37 +349,65 @@ pub fn set_applied(id: OptimizationId, enable: bool) -> Result<(), String> {
         OptimizationId::OptimizeVisualEffects => {
             let vfx_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects";
             let adv_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+            let dwm_key = r"Software\Microsoft\Windows\DWM";
             let desktop_key = r"Control Panel\Desktop";
+            let metrics_key = r"Control Panel\Desktop\WindowMetrics";
 
             if enable {
-                // 3 = Personalizado
+                // 3 = Personalizado (apenas combo box deslizante, miniaturas e fontes suavizadas)
                 write_dword(RegRoot::Hkcu, vfx_key, "VisualFXSetting", 3)
                     .map_err(|e| format!("VisualFXSetting: {e}"))?;
-                // Mantém apenas "Abrir caixa de combinação deslizando" na máscara
                 write_binary(RegRoot::Hkcu, desktop_key, "UserPreferencesMask", &VISUAL_FX_MASK)
                     .map_err(|e| format!("UserPreferencesMask: {e}"))?;
-                // Mantém "Mostrar miniaturas em vez de ícones" (IconsOnly = 0)
+
+                // Explorer\Advanced
                 write_dword(RegRoot::Hkcu, adv_key, "IconsOnly", 0)
                     .map_err(|e| format!("IconsOnly: {e}"))?;
-                // Desativa animações extras da barra de tarefas e seleção translúcida
                 write_dword(RegRoot::Hkcu, adv_key, "TaskbarAnimations", 0)
                     .map_err(|e| format!("TaskbarAnimations: {e}"))?;
                 write_dword(RegRoot::Hkcu, adv_key, "ListviewAlphaSelect", 0)
                     .map_err(|e| format!("ListviewAlphaSelect: {e}"))?;
                 write_dword(RegRoot::Hkcu, adv_key, "ListviewShadow", 0)
                     .map_err(|e| format!("ListviewShadow: {e}"))?;
-                // Mantém "Usar fontes de tela com cantos arredondados" (FontSmoothing = "2")
-                winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-                    .create_subkey(desktop_key)
-                    .and_then(|(k, _)| k.set_value("FontSmoothing", &"2"))
+
+                // DWM (Peek e miniaturas da barra de tarefas)
+                write_dword(RegRoot::Hkcu, dwm_key, "EnableAeroPeek", 0)
+                    .map_err(|e| format!("EnableAeroPeek: {e}"))?;
+                write_dword(RegRoot::Hkcu, dwm_key, "AlwaysHibernateThumbnails", 0)
+                    .map_err(|e| format!("AlwaysHibernateThumbnails: {e}"))?;
+
+                // Arrastar conteúdo da janela, minimizar/maximizar e suavização de fontes
+                write_string(RegRoot::Hkcu, desktop_key, "DragFullWindows", "0")
+                    .map_err(|e| format!("DragFullWindows: {e}"))?;
+                write_string(RegRoot::Hkcu, metrics_key, "MinAnimate", "0")
+                    .map_err(|e| format!("MinAnimate: {e}"))?;
+                write_string(RegRoot::Hkcu, desktop_key, "FontSmoothing", "2")
                     .map_err(|e| format!("FontSmoothing: {e}"))?;
             } else {
                 // 0 = Deixar o Windows escolher a melhor opção para o computador
                 write_dword(RegRoot::Hkcu, vfx_key, "VisualFXSetting", 0)
                     .map_err(|e| format!("VisualFXSetting: {e}"))?;
+                write_dword(RegRoot::Hkcu, adv_key, "IconsOnly", 0)
+                    .map_err(|e| format!("IconsOnly: {e}"))?;
                 write_dword(RegRoot::Hkcu, adv_key, "TaskbarAnimations", 1)
                     .map_err(|e| format!("TaskbarAnimations: {e}"))?;
+                write_dword(RegRoot::Hkcu, adv_key, "ListviewAlphaSelect", 1)
+                    .map_err(|e| format!("ListviewAlphaSelect: {e}"))?;
+                write_dword(RegRoot::Hkcu, adv_key, "ListviewShadow", 1)
+                    .map_err(|e| format!("ListviewShadow: {e}"))?;
+                write_dword(RegRoot::Hkcu, dwm_key, "EnableAeroPeek", 1)
+                    .map_err(|e| format!("EnableAeroPeek: {e}"))?;
+                write_dword(RegRoot::Hkcu, dwm_key, "AlwaysHibernateThumbnails", 1)
+                    .map_err(|e| format!("AlwaysHibernateThumbnails: {e}"))?;
+                write_string(RegRoot::Hkcu, desktop_key, "DragFullWindows", "1")
+                    .map_err(|e| format!("DragFullWindows: {e}"))?;
+                write_string(RegRoot::Hkcu, metrics_key, "MinAnimate", "1")
+                    .map_err(|e| format!("MinAnimate: {e}"))?;
+                write_string(RegRoot::Hkcu, desktop_key, "FontSmoothing", "2")
+                    .map_err(|e| format!("FontSmoothing: {e}"))?;
             }
+
+            apply_visual_effects_spi(enable);
             Ok(())
         }
         OptimizationId::Win10RemoveBloatware => {
@@ -470,3 +529,58 @@ pub fn apply_pending_changes(items: &mut [OptimizationItem]) -> ApplySummary {
 
     summary
 }
+
+/// Aplica os efeitos visuais na sessão atual via `SystemParametersInfoW` para que
+/// o Windows e a janela "Opções de Desempenho" reflitam as alterações imediatamente.
+#[cfg(windows)]
+fn apply_visual_effects_spi(enable: bool) {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, ANIMATIONINFO, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+        SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETCOMBOBOXANIMATION,
+        SPI_SETCURSORSHADOW, SPI_SETDRAGFULLWINDOWS, SPI_SETDROPSHADOW, SPI_SETFONTSMOOTHING,
+        SPI_SETLISTBOXSMOOTHSCROLLING, SPI_SETMENUANIMATION, SPI_SETSELECTIONFADE,
+        SPI_SETTOOLTIPANIMATION,
+    };
+
+    let flags = SPIF_UPDATEINIFILE | SPIF_SENDCHANGE;
+    let off_or_on = if enable { 0usize } else { 1usize } as *mut c_void;
+    let always_on = 1usize as *mut c_void;
+
+    let mut anim = ANIMATIONINFO {
+        cbSize: size_of::<ANIMATIONINFO>() as u32,
+        iMinAnimate: if enable { 0 } else { 1 },
+    };
+
+    unsafe {
+        // Mantidos ativos quando otimizado
+        SystemParametersInfoW(SPI_SETCOMBOBOXANIMATION, 0, always_on, flags);
+        SystemParametersInfoW(SPI_SETFONTSMOOTHING, 1, null_mut(), flags);
+
+        // Desativados quando otimizado (reativados ao reverter)
+        SystemParametersInfoW(
+            SPI_SETANIMATION,
+            size_of::<ANIMATIONINFO>() as u32,
+            &mut anim as *mut ANIMATIONINFO as *mut c_void,
+            flags,
+        );
+        SystemParametersInfoW(
+            SPI_SETDRAGFULLWINDOWS,
+            if enable { 0 } else { 1 },
+            null_mut(),
+            flags,
+        );
+        SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, off_or_on, flags);
+        SystemParametersInfoW(SPI_SETSELECTIONFADE, 0, off_or_on, flags);
+        SystemParametersInfoW(SPI_SETTOOLTIPANIMATION, 0, off_or_on, flags);
+        SystemParametersInfoW(SPI_SETMENUANIMATION, 0, off_or_on, flags);
+        SystemParametersInfoW(SPI_SETDROPSHADOW, 0, off_or_on, flags);
+        SystemParametersInfoW(SPI_SETCURSORSHADOW, 0, off_or_on, flags);
+        SystemParametersInfoW(SPI_SETLISTBOXSMOOTHSCROLLING, 0, off_or_on, flags);
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_visual_effects_spi(_enable: bool) {}
