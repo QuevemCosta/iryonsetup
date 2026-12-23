@@ -1,6 +1,18 @@
 # Iryon Setup
 
-Utilitário desktop nativo, leve e portátil escrito em **Rust** (`eframe`/`egui`) para otimização pós-instalação do **Windows 10** e **Windows 11**, personalização de informações OEM e instalação silenciosa de programas essenciais.
+Utilitário nativo, ultraleve e portátil em **Rust** com interface de terminal interativa (**TUI** via `ratatui` + `crossterm`) para otimização pós-instalação do **Windows 10** e **Windows 11**, gerenciamento de inicialização, personalização de informações OEM e instalação silenciosa de programas essenciais.
+
+---
+
+## Por que TUI (sem Interface Gráfica)?
+
+Originalmente o projeto utilizava uma interface gráfica (`eframe`/`egui`), porém sistemas recém-formatados e máquinas virtuais frequentemente enfrentavam problemas de compatibilidade por falta de dependências externas (`VCRUNTIME140.dll`), drivers de vídeo, OpenGL, Vulkan ou aceleração 3D (DirectX 12).
+
+Como o propósito do **Iryon Setup** é consumir o **mínimo possível de recursos** e executar com confiabilidade exatamente aquilo para o que foi desenvolvido, a interface gráfica foi removida em favor de uma **TUI nativa**:
+- **Compatibilidade universal:** roda em qualquer Windows 10/11 recém-instalado, VMs (VirtualBox, VMware, Hyper-V) sem aceleração 3D, Modo de Segurança e sessões remotas — sem exigir GPU, drivers gráficos ou pacotes redistribuíveis.
+- **Zero dependências externas:** runtime C estático (`+crt-static` em `.cargo/config.toml`) e apenas DLLs básicas do próprio Windows (`ntdll`, `kernel32`, `advapi32`, `user32`, `comdlg32`).
+- **Leve e portátil:** executável único com cerca de **1 MB**.
+- **Interação completa:** suporte a **mouse** (cliques em abas, listas, campos, botões e scroll) e **atalhos de teclado**, além de **barras de progresso em tempo real** para todas as operações em segundo plano.
 
 ---
 
@@ -9,7 +21,7 @@ Utilitário desktop nativo, leve e portátil escrito em **Rust** (`eframe`/`egui
 - **Download direto do executável portátil:** [Baixar iryon-setup.exe (Última Release)](https://github.com/QuevemCosta/iryonsetup/releases/latest/download/iryon-setup.exe)
 - **Página de releases:** [github.com/QuevemCosta/iryonsetup/releases/latest](https://github.com/QuevemCosta/iryonsetup/releases/latest)
 
-> Basta baixar e executar o `iryon-setup.exe` (ele solicitará permissão de Administrador via UAC e abrirá diretamente a interface gráfica, sem janela de terminal).
+> Basta baixar e executar o `iryon-setup.exe`. Ele solicitará permissão de Administrador via UAC e abrirá a interface interativa no console do Windows.
 
 ---
 
@@ -18,7 +30,7 @@ Utilitário desktop nativo, leve e portátil escrito em **Rust** (`eframe`/`egui
 - **Sistema Operacional:** Windows 10 (Build `10240` ou superior) ou Windows 11 (Build `22000` ou superior), edição Desktop (`Workstation`).
   - *Sistemas incompatíveis (Linux, macOS, Windows 7/8 ou Windows Server) são bloqueados na inicialização com um diálogo de erro.*
 - **Privilégios:** Execução como **Administrador** (solicitada automaticamente via UAC pelo manifesto embutido no executável).
-- **Para instalação de programas:** `winget.exe` (*Instalador de Aplicativo* da Microsoft Store). Caso não esteja instalado, o próprio aplicativo oferece um botão **"Instalar Winget"** para instalá-lo automaticamente.
+- **Para instalação de programas:** `winget.exe` (*Instalador de Aplicativo* da Microsoft Store). Caso não esteja instalado, o próprio aplicativo oferece a opção **[W] Instalar Winget** para baixar e registrar automaticamente o pacote oficial e suas dependências (`VCLibs` e `UI.Xaml`).
 
 ---
 
@@ -26,19 +38,21 @@ Utilitário desktop nativo, leve e portátil escrito em **Rust** (`eframe`/`egui
 
 ```text
 iryonsetup/
-├── Cargo.toml                  # Dependências e perfil de release otimizado para tamanho
+├── .cargo/
+│   └── config.toml             # Linkagem estática do CRT (+crt-static) para portabilidade
+├── Cargo.toml                  # Dependências (ratatui, crossterm, winreg, image, windows-sys)
 ├── build.rs                    # Embute ícone (.ico) e manifesto UAC (requireAdministrator)
 ├── assets/
 │   ├── icon.ico                # Ícone multi-resolução (16, 32, 48, 256) do executável
-│   └── icon.png                # Ícone 256×256 da janela/barra de tarefas
+│   └── icon.png                # Ícone 256×256 de referência
 └── src/
-    ├── main.rs                 # Guarda de SO, ocultação do console e inicialização da janela egui
+    ├── main.rs                 # Guarda de SO e inicialização da TUI
     ├── os.rs                   # Detecção exata via RtlGetVersion (ntdll) e MessageBoxW
-    ├── gui.rs                  # Interface gráfica (temas Claro/Escuro, abas, cards e modal de feedback)
-    ├── optimizations.rs        # Leitura bidirecional e aplicação das otimizações
+    ├── tui.rs                  # Interface TUI (teclado/mouse, temas Claro/Escuro, abas, progresso e modais)
+    ├── optimizations.rs        # Leitura bidirecional, execução assíncrona e aplicação via Registro/SPI
+    ├── startup.rs              # Gerenciamento não destrutivo de aplicativos de inicialização (StartupApproved)
     ├── oem.rs                  # Edição de OEMInformation, formatação de telefone e BMP 24-bit 120×120
     ├── programs.rs             # Catálogo, fila assíncrona via winget e instalador do próprio winget
-    ├── program_icons.rs        # Geração dos ícones 24×24 para os programas essenciais
     └── system/
         ├── mod.rs              # Módulo de acesso ao sistema
         ├── registry.rs         # Helpers diretos para HKLM/HKCU (DWORD, SZ, BINARY)
@@ -51,7 +65,7 @@ iryonsetup/
 
 ### Gerar executável portátil (Release)
 
-Em um ambiente com Rust e Visual Studio Build Tools (ou MinGW-w64):
+Em um ambiente com Rust e Visual Studio Build Tools (`x64` MSVC):
 
 ```powershell
 cargo build --release
@@ -62,7 +76,7 @@ O binário final será gerado em `target\release\iryon-setup.exe`.
 ### Como executar
 
 - **Pelo Explorador de Arquivos:** dê um duplo clique em `iryon-setup.exe` e aceite o prompt de Administrador (UAC).
-- **Pelo PowerShell (sem abrir terminal como Admin):**
+- **Pelo PowerShell:**
   ```powershell
   Start-Process .\target\release\iryon-setup.exe -Verb RunAs
   ```
@@ -74,30 +88,28 @@ O binário final será gerado em `target\release\iryon-setup.exe`.
 
 Ao abrir o aplicativo, o **Iryon Setup** identifica automaticamente a versão do Windows no cabeçalho e exibe apenas as opções compatíveis com o sistema detectado.
 
-- **Tema Claro / Tema Escuro:** use o botão no canto superior direito do cabeçalho para alternar entre os temas. A preferência é salva automaticamente no Registro (`HKCU\Software\IryonSetup`).
-- **Feedback visual:** ao concluir ou falhar qualquer operação, um modal centralizado exibe o resultado e, em caso de erro, sugere uma possível solução.
+- **Navegação global:**
+  - **Abas:** teclas `1`–`4`, `←`/`→`, `Tab` ou clique do mouse na aba desejada.
+  - **Listas e campos:** `↑`/`↓`, `PgUp`/`PgDn`, scroll do mouse ou clique direto.
+  - **Tema Claro / Escuro:** pressione `T` ou clique no botão **Tema** no cabeçalho (preferência salva em `HKCU\Software\IryonSetup`).
+  - **Sair:** `Q` ou `Esc`.
+- **Barras de progresso e feedback:** operações demoradas (otimizações, instalação de programas, instalação do `winget`, salvamento OEM, inicialização e reinício do Explorer) rodam em segundo plano com barra de progresso em tempo real e exibem um modal centralizado ao concluir, com sugestão de solução em caso de erro.
 
-### 1. Aba "Otimizações do Sistema"
+### 1. Aba `[1] Otimizações`
 
-A tela realiza uma **leitura bidirecional** do Registro e dos pacotes instalados antes de exibir as opções:
-- **Checkbox marcado ao abrir:** a otimização já está ativa no sistema.
-- **Indicador `*`:** indica alteração pendente (ainda não salva).
-- **Atalhos rápidos:** use **Perfil Leve** para marcar todas as otimizações recomendadas ou **Desmarcar Tudo** para limpar a seleção.
-- **Detalhes técnicos:** passe o mouse sobre o ícone **`(i)`** à direita de cada item para visualizar a chave de Registro ou comando correspondente.
-- **Reversão:** desmarque uma opção já aplicada e salve para restaurar a configuração padrão *(exceto pacotes Appx já desinstalados)*.
-
-**Fluxo de uso:**
-1. Marque ou desmarque as otimizações desejadas.
-2. Clique em **Salvar / Aplicar Alterações** no rodapé.
-3. Caso alguma alteração visual ou da barra de tarefas exija recarregar a interface do Windows, o modal ou rodapé oferecerá o botão **Reiniciar Explorer**.
-4. Use **Recarregar Estado** a qualquer momento para reler o Registro.
+Realiza uma **leitura bidirecional** do Registro e dos pacotes instalados antes de exibir as opções:
+- **`[x]` ao abrir:** a otimização já está ativa no sistema.
+- **Indicador `*`:** alteração pendente (ainda não aplicada).
+- **Painel lateral de detalhes:** exibe a descrição amigável e o detalhe técnico do item selecionado.
+- **Atalhos:** `[L]` Perfil Leve (marca tudo), `[D]` Desmarcar Tudo, `[Espaço]` alternar item, `[A]` / `[Enter]` Aplicar Alterações, `[R]` Recarregar e `[E]` Reiniciar Explorer (quando necessário).
 
 #### Otimizações disponíveis
 
 - **Comuns (Windows 10 e 11):**
   - *Desativar Telemetria e Diagnóstico:* define `AllowTelemetry = 0` e desativa o serviço `DiagTrack`.
   - *Desabilitar Efeitos de Transparência:* define `EnableTransparency = 0`.
-  - *Otimizar Efeitos Visuais (Desempenho):* configura `VisualFXSetting = 3` e `UserPreferencesMask`, mantendo apenas caixa de combinação deslizante, miniaturas (`IconsOnly = 0`) e fontes suavizadas (`FontSmoothing = "2"`).
+  - *Otimizar Efeitos Visuais (Desempenho):* configura `VisualFXSetting = 3`, `UserPreferencesMask`, chaves DWM/Desktop e aplica imediatamente via `SystemParametersInfoW`, mantendo apenas combo box deslizante, miniaturas (`IconsOnly = 0`) e fontes suavizadas (`FontSmoothing = "2"`).
+  - *Ocultar Pesquisa da Barra de Tarefas:* define `SearchboxTaskbarMode = 0` em `HKCU\Software\Microsoft\Windows\CurrentVersion\Search`.
 - **Exclusivas do Windows 10:**
   - *Remover Bloatware Nativo (Appx):* desinstala Xbox, Clima, Notícias, Dicas, 3D Viewer e apps relacionados.
   - *Desativar Notícias e Interesses:* oculta o feed da barra de tarefas (`ShellFeedsTaskbarViewMode = 2` e `EnableFeeds = 0`).
@@ -110,40 +122,40 @@ A tela realiza uma **leitura bidirecional** do Registro e dos pacotes instalados
 
 ---
 
-### 2. Aba "Informações OEM"
+### 2. Aba `[2] Inicialização`
 
-Permite personalizar os dados de fabricante e suporte exibidos nas propriedades do sistema do Windows (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation`), com pré-visualização ao vivo do logotipo à direita.
-
-**Campos disponíveis:**
-- **Fabricante**
-- **Modelo**
-- **Telefone de Suporte** *(formatado automaticamente para `(00) 0 0000-0000` ao salvar)*
-- **Horário de Atendimento**
-- **Site**
-- **Logo (.bmp)**
-
-**Fluxo de uso:**
-1. Opcionalmente, clique em **Preencher Padrão Iryon** para carregar os valores base e editar apenas o necessário.
-2. Para o logotipo, clique em **Selecionar PNG/JPG...** e escolha qualquer imagem `.png`, `.jpg`, `.jpeg` ou `.bmp`. O programa converte e redimensiona automaticamente para **BMP 24-bit 120×120 pixels**, salvando em `C:\Windows\System32\oemlogo.bmp` e exibindo na pré-visualização.
-   - *Dica:* colar um caminho `.png`/`.jpg` diretamente no campo e clicar em salvar também dispara a conversão automática.
-3. Clique em **Salvar Informações OEM** para gravar no Registro. Campos deixados em branco são removidos da chave OEM.
-4. Para apagar todas as informações OEM do Registro, clique em **Limpar / Remover**.
+Gerencia aplicativos configurados para iniciar com o Windows (`HKCU` / `HKLM` / `WOW6432Node`) através de `StartupApproved`, o mesmo mecanismo não destrutivo do Gerenciador de Tarefas.
+- **`[Espaço]` ou clique:** alterna entre `[ATIVO]` e `[DESATIVADO]`.
+- **`[A]` / `[Enter]`:** salva as alterações no Registro.
+- **`[R]`:** recarrega a lista.
 
 ---
 
-### 3. Aba "Programas Essenciais"
+### 3. Aba `[3] Informações OEM`
 
-Permite instalar aplicativos de terceiros silenciosamente via `winget` sem travar a interface gráfica. Caso o `winget` não esteja presente no sistema, um aviso com o botão **Instalar Winget** é exibido no topo da aba.
+Permite personalizar os dados de fabricante e suporte exibidos nas propriedades do sistema do Windows (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation`) em um formulário organizado em **duas colunas** (3 linhas × 2 colunas):
+- **Fabricante (Manufacturer)** | **Modelo (Model)**
+- **Telefone de Suporte** *(formatado automaticamente para `(00) 0 0000-0000`)* | **Horário de Suporte**
+- **Site / URL de Suporte** | **Logo OEM**
+
+**Fluxo de uso:**
+1. Clique em qualquer campo (ou navegue com `↑`/`↓` e pressione `Enter`) para editar. `Tab` avança para o próximo campo.
+2. Para o logotipo, pressione `Enter` no campo **Logo OEM** ou `[L]` para abrir o seletor de arquivos e escolher `.png`, `.jpg`, `.jpeg` ou `.bmp` (ou `[E]` para digitar o caminho manualmente). Ao salvar, imagens PNG/JPG são convertidas automaticamente para **BMP 24-bit 120×120 pixels** em `C:\Windows\System32\oemlogo.bmp`.
+3. Use `[P]` para preencher o **Padrão Iryon**, `[S]` para **Salvar OEM**, `[X]` para **Limpar OEM** do Registro e `[R]` para **Recarregar**.
+
+---
+
+### 4. Aba `[4] Programas`
+
+Permite instalar aplicativos de terceiros silenciosamente via `winget` sem travar a interface. Caso o `winget` não esteja disponível no sistema, a opção **[W] Instalar Winget** realiza o download e registro automático do *App Installer* com suas dependências.
 
 **Catálogo atual:**
 - **Navegadores:** Mozilla Firefox, Google Chrome, Vivaldi.
 - **Utilitários e Produtividade:** Pacote Office (Microsoft 365), PDFgear, WinRAR.
-- *(Passe o mouse sobre o ícone **`(i)`** de cada card para visualizar o identificador `winget` do pacote).*
 
 **Fluxo de uso:**
-1. Marque os programas desejados (ou use **Selecionar Todos** / **Limpar Seleção**).
-2. Clique em **Instalar Selecionados**.
-3. Acompanhe o status em tempo real ao lado de cada item e aguarde o modal de conclusão.
+1. Marque os programas desejados com `Espaço`/clique (ou `[A]` Selecionar Todos / `[D]` Limpar Seleção).
+2. Pressione `[I]` ou `Enter` para iniciar a instalação em lote e acompanhe a barra de progresso.
 
 ---
 
@@ -151,8 +163,8 @@ Permite instalar aplicativos de terceiros silenciosamente via `winget` sem trava
 
 ### Adicionar uma nova otimização
 1. Adicione uma variante ao enum `OptimizationId` em [src/optimizations.rs](src/optimizations.rs).
-2. Inclua o item em `load_optimizations_for_os()`, adicione a descrição amigável em `friendly_description()` ([src/gui.rs](src/gui.rs)) e implemente `is_applied()` e `set_applied()`.
+2. Inclua o item em `load_optimizations_for_os()`, adicione a descrição amigável em `friendly_description()` ([src/tui.rs](src/tui.rs)) e implemente `is_applied()` e `set_applied()`.
 
 ### Adicionar um novo programa (`winget`)
 1. Consulte o ID exato com `winget search <nome>`.
-2. Adicione uma nova entrada `ProgramEntry` na constante `ESSENTIAL_PROGRAMS` em [src/programs.rs](src/programs.rs) (e opcionalmente o ícone em [src/program_icons.rs](src/program_icons.rs)). A interface criará o card automaticamente.
+2. Adicione uma nova entrada `ProgramEntry` na constante `ESSENTIAL_PROGRAMS` em [src/programs.rs](src/programs.rs). A TUI exibirá o item automaticamente na lista.
