@@ -1543,10 +1543,7 @@ impl TuiApp {
                 Constraint::Length(3),
                 Constraint::Length(3),
                 Constraint::Length(3),
-                Constraint::Length(3),
-                Constraint::Length(3),
-                Constraint::Length(3),
-                Constraint::Min(1),
+                Constraint::Min(2),
             ])
             .split(inner);
 
@@ -1556,53 +1553,68 @@ impl TuiApp {
             ("Telefone de Suporte", self.oem_info.support_phone.as_str()),
             ("Horário de Suporte", self.oem_info.support_hours.as_str()),
             ("Site / URL de Suporte", self.oem_info.support_url.as_str()),
-            ("Logo OEM (PNG/JPG/BMP — Enter abre seletor, E edita caminho)", self.oem_info.logo.as_str()),
+            ("Logo OEM (Enter=seletor, E=editar)", self.oem_info.logo.as_str()),
         ];
 
-        for (i, (label, val)) in fields.iter().enumerate() {
-            let selected = self.oem_selected == i;
-            let editing = selected && self.oem_editing;
-            let border_color = if editing {
-                p.ok
-            } else if selected {
-                p.accent
-            } else {
-                p.border
-            };
-            let title = if editing {
-                format!(" {label} [EDITANDO — Enter/Esc conclui] ")
-            } else {
-                format!(" {label} ")
-            };
-            let display = if editing {
-                format!("{val}|")
-            } else {
-                (*val).to_string()
-            };
-            let w = Paragraph::new(display)
-                .style(Style::default().fg(p.fg))
-                .block(
-                    Block::default()
-                        .title(title)
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(border_color))
-                        .style(Style::default().bg(if selected { p.highlight_bg } else { p.bg })),
-                );
-            frame.render_widget(w, rows[i]);
-            self.hit_map.oem_fields.push((rows[i], i));
+        for row_idx in 0..3 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(rows[row_idx]);
+
+            for col_idx in 0..2 {
+                let i = row_idx * 2 + col_idx;
+                let (label, val) = fields[i];
+                let selected = self.oem_selected == i;
+                let editing = selected && self.oem_editing;
+                let border_color = if editing {
+                    p.ok
+                } else if selected {
+                    p.accent
+                } else {
+                    p.border
+                };
+                let title = if editing {
+                    format!(" {label} [EDITANDO — Enter/Esc] ")
+                } else {
+                    format!(" {label} ")
+                };
+                let display = if editing {
+                    format!("{val}|")
+                } else {
+                    val.to_string()
+                };
+                let w = Paragraph::new(display)
+                    .style(Style::default().fg(p.fg))
+                    .block(
+                        Block::default()
+                            .title(title)
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(border_color))
+                            .style(Style::default().bg(if selected { p.highlight_bg } else { p.bg })),
+                    );
+                frame.render_widget(w, cols[col_idx]);
+                self.hit_map.oem_fields.push((cols[col_idx], i));
+            }
         }
 
         let logo_exists = !self.oem_info.logo.trim().is_empty() && Path::new(self.oem_info.logo.trim()).exists();
-        let hint = Paragraph::new(Line::from(vec![
-            Span::styled("Status da logo: ", Style::default().fg(p.fg_muted)),
-            if logo_exists {
-                Span::styled("Arquivo encontrado (será convertido para BMP 120×120 ao salvar)", Style::default().fg(p.ok))
-            } else {
-                Span::styled("Arquivo não encontrado ou vazio", Style::default().fg(p.warn))
-            },
-        ]));
-        frame.render_widget(hint, rows[6]);
+        let hint = Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled("Status da logo: ", Style::default().fg(p.fg_muted)),
+                if logo_exists {
+                    Span::styled("Arquivo encontrado (será convertido para BMP 120×120 ao salvar)", Style::default().fg(p.ok))
+                } else {
+                    Span::styled("Arquivo não encontrado ou vazio", Style::default().fg(p.warn))
+                },
+            ]),
+            Line::from(Span::styled(
+                "Dica: clique em um campo ou use ↑↓/Enter para editar, Tab para avançar e [S] para salvar.",
+                Style::default().fg(p.fg_muted),
+            )),
+        ]);
+        frame.render_widget(hint, rows[3]);
     }
 
     fn draw_programs(&mut self, frame: &mut Frame, area: Rect, p: ThemePalette) {
