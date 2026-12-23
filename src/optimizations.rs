@@ -37,6 +37,7 @@ pub enum OptimizationId {
     DisableTelemetry,
     DisableTransparency,
     OptimizeVisualEffects,
+    HideTaskbarSearch,
 
     // --- Exclusivos Windows 10 ---
     Win10RemoveBloatware,
@@ -123,6 +124,15 @@ pub fn load_optimizations_for_os(os: WindowsVersion) -> Vec<OptimizationItem> {
             scope: OptimizationScope::Common,
             title: "Otimizar Efeitos Visuais (Desempenho)",
             description: "Mantém apenas combo box deslizante, miniaturas e fontes suavizadas.",
+            requires_explorer_restart: true,
+            initial_state: false,
+            checked: false,
+        },
+        OptimizationItem {
+            id: OptimizationId::HideTaskbarSearch,
+            scope: OptimizationScope::Common,
+            title: "Ocultar Pesquisa da Barra de Tarefas",
+            description: "Define SearchboxTaskbarMode = 0 para ocultar a caixa/ícone de pesquisa.",
             requires_explorer_restart: true,
             initial_state: false,
             checked: false,
@@ -233,6 +243,13 @@ pub fn is_applied(id: OptimizationId) -> bool {
                 RegRoot::Hkcu,
                 r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize",
                 "EnableTransparency",
+            ) == Some(0)
+        }
+        OptimizationId::HideTaskbarSearch => {
+            read_dword(
+                RegRoot::Hkcu,
+                r"Software\Microsoft\Windows\CurrentVersion\Search",
+                "SearchboxTaskbarMode",
             ) == Some(0)
         }
         OptimizationId::OptimizeVisualEffects => {
@@ -348,6 +365,17 @@ pub fn set_applied(id: OptimizationId, enable: bool) -> Result<(), String> {
                 val,
             )
             .map_err(|e| format!("Transparência: {e}"))
+        }
+        OptimizationId::HideTaskbarSearch => {
+            // 0 = Oculto, 2 = Caixa de pesquisa padrão
+            let val = if enable { 0 } else { 2 };
+            write_dword(
+                RegRoot::Hkcu,
+                r"Software\Microsoft\Windows\CurrentVersion\Search",
+                "SearchboxTaskbarMode",
+                val,
+            )
+            .map_err(|e| format!("Pesquisa da Barra de Tarefas: {e}"))
         }
         OptimizationId::OptimizeVisualEffects => {
             let vfx_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects";

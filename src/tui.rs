@@ -421,6 +421,9 @@ impl TuiApp {
             OptimizationId::OptimizeVisualEffects => {
                 "Mantém apenas fontes suaves e miniaturas, deixando o sistema mais ágil."
             }
+            OptimizationId::HideTaskbarSearch => {
+                "Oculta a caixa ou ícone de pesquisa na barra de tarefas do Windows."
+            }
             OptimizationId::Win10RemoveBloatware => {
                 "Desinstala Xbox, Clima, Notícias, Dicas, 3D Viewer e apps similares."
             }
