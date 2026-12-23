@@ -8,6 +8,9 @@
 //!    em `set_applied()`.
 
 use crate::os::WindowsVersion;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
 use crate::system::powershell::{
     is_any_appx_installed, remove_appx_packages, set_service_disabled,
 };
@@ -501,6 +504,64 @@ pub struct ApplySummary {
     pub applied_count: usize,
     pub needs_explorer_restart: bool,
     pub errors: Vec<String>,
+}
+
+/// Eventos de progresso emitidos durante a aplicação assíncrona das otimizações.
+#[derive(Debug)]
+pub enum OptProgressEvent {
+    Started {
+        title: &'static str,
+        index: usize,
+        total: usize,
+    },
+    ItemSucceeded {
+        id: OptimizationId,
+        new_state: bool,
+    },
+    Completed(ApplySummary),
+}
+
+/// Aplica as alterações pendentes em uma thread em segundo plano, emitindo eventos
+/// de progresso para atualizar a barra de progresso na interface.
+pub fn start_apply_pending_changes(items: Vec<OptimizationItem>) -> Receiver<OptProgressEvent> {
+    let (tx, rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let pending: Vec<OptimizationItem> = items
+            .into_iter()
+            .filter(|item| item.checked != item.initial_state)
+            .collect();
+        let total = pending.len();
+        let mut summary = ApplySummary::default();
+
+        for (idx, item) in pending.into_iter().enumerate() {
+            let _ = tx.send(OptProgressEvent::Started {
+                title: item.title,
+                index: idx + 1,
+                total,
+            });
+
+            match set_applied(item.id, item.checked) {
+                Ok(()) => {
+                    summary.applied_count += 1;
+                    if item.requires_explorer_restart {
+                        summary.needs_explorer_restart = true;
+                    }
+                    let _ = tx.send(OptProgressEvent::ItemSucceeded {
+                        id: item.id,
+                        new_state: item.checked,
+                    });
+                }
+                Err(err) => {
+                    summary.errors.push(format!("{}: {err}", item.title));
+                }
+            }
+        }
+
+        let _ = tx.send(OptProgressEvent::Completed(summary));
+    });
+
+    rx
 }
 
 /// Aplica apenas as otimizações cujo estado atual no checkbox difere do `initial_state`.

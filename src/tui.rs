@@ -5,7 +5,8 @@
 
 use std::io::{self, Stdout};
 use std::path::Path;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::Duration;
 
 use crossterm::event::{
@@ -21,14 +22,14 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::{Frame, Terminal};
 
 use crate::oem::{convert_and_install_logo, format_br_phone, pick_logo_image_file, OemInfo};
 use crate::optimizations::{
-    apply_pending_changes, load_optimizations_for_os, OptimizationId, OptimizationItem,
-    OptimizationScope,
+    load_optimizations_for_os, start_apply_pending_changes, OptProgressEvent, OptimizationId,
+    OptimizationItem, OptimizationScope,
 };
 use crate::os::WindowsVersion;
 use crate::programs::{
@@ -212,6 +213,26 @@ enum ActionId {
     ModalAction,
 }
 
+#[derive(Debug, Clone)]
+struct ActivityProgress {
+    label: String,
+    current: usize,
+    total: usize, // 0 = barra indeterminada animada
+}
+
+enum SimpleTaskOutcome {
+    StartupApplied {
+        items: Vec<StartupItem>,
+        result: Result<usize, String>,
+    },
+    OemSaved {
+        updated_logo: String,
+        result: Result<(), String>,
+        logo_err: Option<String>,
+    },
+    ExplorerRestarted,
+}
+
 #[derive(Default)]
 struct HitMap {
     theme_btn: Option<Rect>,
@@ -242,6 +263,10 @@ struct TuiApp {
     install_rx: Option<Receiver<InstallProgressEvent>>,
     winget_available: bool,
     winget_install_rx: Option<Receiver<Result<(), String>>>,
+    opt_rx: Option<Receiver<OptProgressEvent>>,
+    simple_task_rx: Option<Receiver<SimpleTaskOutcome>>,
+    activity_progress: Option<ActivityProgress>,
+    spinner_tick: usize,
 
     feedback_modal: Option<FeedbackModal>,
     active_tab: ActiveTab,
@@ -294,6 +319,10 @@ impl TuiApp {
             install_rx: None,
             winget_available,
             winget_install_rx: None,
+            opt_rx: None,
+            simple_task_rx: None,
+            activity_progress: None,
+            spinner_tick: 0,
             feedback_modal: None,
             active_tab: ActiveTab::Optimizations,
             theme_mode,
@@ -431,9 +460,20 @@ impl TuiApp {
             .count()
     }
 
-    fn poll_install_events(&mut self) {
-        let mut completed: Option<(usize, usize)> = None;
+    fn is_busy(&self) -> bool {
+        self.install_rx.is_some()
+            || self.winget_install_rx.is_some()
+            || self.opt_rx.is_some()
+            || self.simple_task_rx.is_some()
+    }
 
+    fn poll_background_tasks(&mut self) {
+        if self.activity_progress.is_some() {
+            self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        }
+
+        // 1. Instalação de programas em lote
+        let mut completed: Option<(usize, usize)> = None;
         if let Some(rx) = &self.install_rx {
             while let Ok(event) = rx.try_recv() {
                 match event {
@@ -450,6 +490,11 @@ impl TuiApp {
                         {
                             p.state = ProgramInstallState::Installing;
                         }
+                        self.activity_progress = Some(ActivityProgress {
+                            label: format!("Instalando {name}"),
+                            current: index,
+                            total,
+                        });
                         self.status_is_error = false;
                         self.status_message =
                             Some(format!("Instalando ({index}/{total}): {name}..."));
@@ -481,6 +526,7 @@ impl TuiApp {
 
         if let Some((success_count, error_count)) = completed {
             self.install_rx = None;
+            self.activity_progress = None;
             if error_count == 0 {
                 self.show_success_modal(
                     "Instalação concluída",
@@ -501,6 +547,7 @@ impl TuiApp {
             }
         }
 
+        // 2. Instalação do Winget
         let mut winget_done = None;
         if let Some(rx) = &self.winget_install_rx {
             if let Ok(res) = rx.try_recv() {
@@ -509,6 +556,7 @@ impl TuiApp {
         }
         if let Some(res) = winget_done {
             self.winget_install_rx = None;
+            self.activity_progress = None;
             match res {
                 Ok(()) => {
                     self.winget_available = true;
@@ -529,6 +577,142 @@ impl TuiApp {
                             "{sol} Alternativamente, abra a Microsoft Store e atualize o \"Instalador de Aplicativo\"."
                         )),
                         true,
+                    );
+                }
+            }
+        }
+
+        // 3. Aplicação de otimizações do sistema
+        let mut opt_done = None;
+        if let Some(rx) = &self.opt_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    OptProgressEvent::Started {
+                        title,
+                        index,
+                        total,
+                    } => {
+                        self.activity_progress = Some(ActivityProgress {
+                            label: format!("Aplicando: {title}"),
+                            current: index,
+                            total,
+                        });
+                        self.status_is_error = false;
+                        self.status_message =
+                            Some(format!("Aplicando otimização ({index}/{total}): {title}..."));
+                    }
+                    OptProgressEvent::ItemSucceeded { id, new_state } => {
+                        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+                            item.initial_state = new_state;
+                            item.checked = new_state;
+                        }
+                    }
+                    OptProgressEvent::Completed(summary) => {
+                        opt_done = Some(summary);
+                    }
+                }
+            }
+        }
+        if let Some(summary) = opt_done {
+            self.opt_rx = None;
+            self.activity_progress = None;
+            if summary.errors.is_empty() {
+                if summary.applied_count == 0 {
+                    self.show_success_modal(
+                        "Nenhuma alteração pendente",
+                        "Todas as opções selecionadas já correspondem ao estado atual do Windows.",
+                        None,
+                        false,
+                    );
+                } else {
+                    self.needs_explorer_restart |= summary.needs_explorer_restart;
+                    let solution = if self.needs_explorer_restart {
+                        Some("Algumas alterações visuais exigem reiniciar o Windows Explorer para entrar em vigor.".to_string())
+                    } else {
+                        None
+                    };
+                    self.show_success_modal(
+                        "Otimizações aplicadas",
+                        format!("{} alteração(ões) aplicada(s) com sucesso.", summary.applied_count),
+                        solution,
+                        self.needs_explorer_restart,
+                    );
+                }
+            } else {
+                let err_text = summary.errors.join("\n");
+                let sol = Self::suggest_solution(&err_text);
+                self.show_error_modal(
+                    "Erro ao aplicar otimizações",
+                    format!("Aplicado(s): {}. Falhas:\n{err_text}", summary.applied_count),
+                    Some(sol),
+                    false,
+                );
+            }
+        }
+
+        // 4. Tarefas rápidas em segundo plano (Inicialização, OEM, Explorer)
+        let mut simple_done = None;
+        if let Some(rx) = &self.simple_task_rx {
+            if let Ok(outcome) = rx.try_recv() {
+                simple_done = Some(outcome);
+            }
+        }
+        if let Some(outcome) = simple_done {
+            self.simple_task_rx = None;
+            self.activity_progress = None;
+            match outcome {
+                SimpleTaskOutcome::StartupApplied { items, result } => {
+                    self.startup_items = items;
+                    match result {
+                        Ok(0) => self.show_success_modal(
+                            "Nenhuma alteração pendente",
+                            "Todos os aplicativos já estão no estado configurado.",
+                            None,
+                            false,
+                        ),
+                        Ok(count) => self.show_success_modal(
+                            "Inicialização atualizada",
+                            format!("{count} aplicativo(s) atualizado(s) na inicialização do Windows."),
+                            None,
+                            false,
+                        ),
+                        Err(err) => {
+                            let sol = Self::suggest_solution(&err);
+                            self.show_error_modal("Erro ao atualizar inicialização", err, Some(sol), false);
+                        }
+                    }
+                }
+                SimpleTaskOutcome::OemSaved {
+                    updated_logo,
+                    result,
+                    logo_err,
+                } => {
+                    self.oem_info.logo = updated_logo;
+                    if let Some(err) = logo_err {
+                        let sol = Self::suggest_solution(&err);
+                        self.show_error_modal("Erro ao converter logo", err, Some(sol), false);
+                    } else {
+                        match result {
+                            Ok(()) => self.show_success_modal(
+                                "Informações OEM salvas",
+                                "As informações OEM foram gravadas no Registro do Windows com sucesso.",
+                                None,
+                                false,
+                            ),
+                            Err(err) => {
+                                let sol = Self::suggest_solution(&err);
+                                self.show_error_modal("Erro ao salvar OEM", err, Some(sol), false);
+                            }
+                        }
+                    }
+                }
+                SimpleTaskOutcome::ExplorerRestarted => {
+                    self.needs_explorer_restart = false;
+                    self.show_success_modal(
+                        "Explorer reiniciado",
+                        "O Windows Explorer foi reiniciado com sucesso.",
+                        None,
+                        false,
                     );
                 }
             }
@@ -581,79 +765,72 @@ impl TuiApp {
                 self.status_message = Some("Estado do Registro e pacotes recarregado.".to_string());
             }
             ActionId::OptApply => {
-                let summary = apply_pending_changes(&mut self.items);
-                if summary.errors.is_empty() {
-                    if summary.applied_count == 0 {
-                        self.show_success_modal(
-                            "Nenhuma alteração pendente",
-                            "Todas as opções selecionadas já correspondem ao estado atual do Windows.",
-                            None,
-                            false,
-                        );
-                    } else {
-                        self.needs_explorer_restart |= summary.needs_explorer_restart;
-                        let solution = if self.needs_explorer_restart {
-                            Some("Algumas alterações visuais exigem reiniciar o Windows Explorer para entrar em vigor.".to_string())
-                        } else {
-                            None
-                        };
-                        self.show_success_modal(
-                            "Otimizações aplicadas",
-                            format!("{} alteração(ões) aplicada(s) com sucesso.", summary.applied_count),
-                            solution,
-                            self.needs_explorer_restart,
-                        );
-                    }
-                } else {
-                    let err_text = summary.errors.join("\n");
-                    let sol = Self::suggest_solution(&err_text);
-                    self.show_error_modal(
-                        "Erro ao aplicar otimizações",
-                        format!("Aplicado(s): {}. Falhas:\n{err_text}", summary.applied_count),
-                        Some(sol),
+                if self.is_busy() {
+                    return;
+                }
+                let pending_count = self.pending_changes_count();
+                if pending_count == 0 {
+                    self.show_success_modal(
+                        "Nenhuma alteração pendente",
+                        "Todas as opções selecionadas já correspondem ao estado atual do Windows.",
+                        None,
                         false,
                     );
+                    return;
                 }
+                self.activity_progress = Some(ActivityProgress {
+                    label: "Iniciando otimizações".to_string(),
+                    current: 0,
+                    total: pending_count,
+                });
+                self.opt_rx = Some(start_apply_pending_changes(self.items.clone()));
             }
             ActionId::RestartExplorer => {
-                let _ = run_powershell("Stop-Process -Name explorer -Force; Start-Process explorer.exe");
-                self.needs_explorer_restart = false;
-                self.show_success_modal(
-                    "Explorer reiniciado",
-                    "O Windows Explorer foi reiniciado com sucesso.",
-                    None,
-                    false,
-                );
+                if self.is_busy() {
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.activity_progress = Some(ActivityProgress {
+                    label: "Reiniciando Windows Explorer...".to_string(),
+                    current: 0,
+                    total: 0,
+                });
+                self.simple_task_rx = Some(rx);
+                thread::spawn(move || {
+                    let _ = run_powershell("Stop-Process -Name explorer -Force; Start-Process explorer.exe");
+                    let _ = tx.send(SimpleTaskOutcome::ExplorerRestarted);
+                });
             }
             ActionId::StartupReload => {
+                if self.is_busy() {
+                    return;
+                }
                 self.startup_items = load_startup_items();
                 self.startup_selected = self.startup_selected.min(self.startup_items.len().saturating_sub(1));
                 self.startup_state.select((!self.startup_items.is_empty()).then_some(self.startup_selected));
                 self.status_is_error = false;
                 self.status_message = Some("Lista de inicialização recarregada.".to_string());
             }
-            ActionId::StartupApply => match apply_startup_changes(&mut self.startup_items) {
-                Ok(0) => {
-                    self.show_success_modal(
-                        "Nenhuma alteração pendente",
-                        "Todos os aplicativos já estão no estado configurado.",
-                        None,
-                        false,
-                    );
+            ActionId::StartupApply => {
+                if self.is_busy() {
+                    return;
                 }
-                Ok(count) => {
-                    self.show_success_modal(
-                        "Inicialização atualizada",
-                        format!("{count} aplicativo(s) atualizado(s) na inicialização do Windows."),
-                        None,
-                        false,
-                    );
-                }
-                Err(err) => {
-                    let sol = Self::suggest_solution(&err);
-                    self.show_error_modal("Erro ao atualizar inicialização", err, Some(sol), false);
-                }
-            },
+                let mut items_clone = self.startup_items.clone();
+                let (tx, rx) = mpsc::channel();
+                self.activity_progress = Some(ActivityProgress {
+                    label: "Aplicando alterações de inicialização...".to_string(),
+                    current: 0,
+                    total: 0,
+                });
+                self.simple_task_rx = Some(rx);
+                thread::spawn(move || {
+                    let result = apply_startup_changes(&mut items_clone);
+                    let _ = tx.send(SimpleTaskOutcome::StartupApplied {
+                        items: items_clone,
+                        result,
+                    });
+                });
+            }
             ActionId::OemBrowseLogo => {
                 self.finish_oem_edit();
                 if let Some(path) = pick_logo_image_file() {
@@ -692,38 +869,40 @@ impl TuiApp {
                 self.status_message = Some("Informações OEM recarregadas do Registro.".to_string());
             }
             ActionId::OemSave => {
+                if self.is_busy() {
+                    return;
+                }
                 self.finish_oem_edit();
                 self.oem_info.support_phone = format_br_phone(&self.oem_info.support_phone);
-
-                let trimmed_logo = self.oem_info.logo.trim().to_string();
-                let lower = trimmed_logo.to_lowercase();
-                let mut logo_err: Option<String> = None;
-                if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-                    match convert_and_install_logo(Path::new(&trimmed_logo)) {
-                        Ok(dest_path) => self.oem_info.logo = dest_path,
-                        Err(err) => logo_err = Some(err),
-                    }
-                }
-
-                if let Some(err) = logo_err {
-                    let sol = Self::suggest_solution(&err);
-                    self.show_error_modal("Erro ao converter logo", err, Some(sol), false);
-                } else {
-                    match self.oem_info.save_to_registry() {
-                        Ok(()) => {
-                            self.show_success_modal(
-                                "Informações OEM salvas",
-                                "As informações OEM foram gravadas no Registro do Windows com sucesso.",
-                                None,
-                                false,
-                            );
-                        }
-                        Err(err) => {
-                            let sol = Self::suggest_solution(&err);
-                            self.show_error_modal("Erro ao salvar OEM", err, Some(sol), false);
+                let mut oem_clone = self.oem_info.clone();
+                let (tx, rx) = mpsc::channel();
+                self.activity_progress = Some(ActivityProgress {
+                    label: "Convertendo logo e salvando informações OEM...".to_string(),
+                    current: 0,
+                    total: 0,
+                });
+                self.simple_task_rx = Some(rx);
+                thread::spawn(move || {
+                    let trimmed_logo = oem_clone.logo.trim().to_string();
+                    let lower = trimmed_logo.to_lowercase();
+                    let mut logo_err: Option<String> = None;
+                    if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                        match convert_and_install_logo(Path::new(&trimmed_logo)) {
+                            Ok(dest_path) => oem_clone.logo = dest_path,
+                            Err(err) => logo_err = Some(err),
                         }
                     }
-                }
+                    let result = if logo_err.is_none() {
+                        oem_clone.save_to_registry()
+                    } else {
+                        Ok(())
+                    };
+                    let _ = tx.send(SimpleTaskOutcome::OemSaved {
+                        updated_logo: oem_clone.logo,
+                        result,
+                        logo_err,
+                    });
+                });
             }
             ActionId::ProgSelectAll => {
                 if self.install_rx.is_none() && self.winget_install_rx.is_none() {
@@ -762,15 +941,26 @@ impl TuiApp {
                         .filter(|pr| pr.selected)
                         .map(|pr| pr.entry)
                         .collect();
+                    let total = entries.len();
+                    self.activity_progress = Some(ActivityProgress {
+                        label: "Preparando instalação de programas".to_string(),
+                        current: 0,
+                        total,
+                    });
                     self.install_rx = Some(start_batch_install(entries));
                 }
             }
             ActionId::ProgInstallWinget => {
-                if self.winget_install_rx.is_none() && self.install_rx.is_none() {
+                if !self.is_busy() {
                     self.feedback_modal = None;
                     self.status_is_error = false;
                     self.status_message =
                         Some("Baixando e instalando o Winget (App Installer) + dependências...".to_string());
+                    self.activity_progress = Some(ActivityProgress {
+                        label: "Baixando e instalando Winget + dependências...".to_string(),
+                        current: 0,
+                        total: 0,
+                    });
                     self.winget_install_rx = Some(start_winget_install());
                 }
             }
@@ -1070,15 +1260,27 @@ impl TuiApp {
 
         frame.render_widget(Block::default().style(Style::default().bg(p.bg).fg(p.fg)), area);
 
+        let has_progress = self.activity_progress.is_some();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3), // Header
-                Constraint::Length(3), // Tabs
-                Constraint::Min(10),   // Body
-                Constraint::Length(3), // Action buttons
-                Constraint::Length(2), // Status + hints
-            ])
+            .constraints(if has_progress {
+                vec![
+                    Constraint::Length(3), // Header
+                    Constraint::Length(3), // Tabs
+                    Constraint::Min(8),    // Body
+                    Constraint::Length(3), // Progress bar
+                    Constraint::Length(3), // Action buttons
+                    Constraint::Length(2), // Status + hints
+                ]
+            } else {
+                vec![
+                    Constraint::Length(3), // Header
+                    Constraint::Length(3), // Tabs
+                    Constraint::Min(10),   // Body
+                    Constraint::Length(3), // Action buttons
+                    Constraint::Length(2), // Status + hints
+                ]
+            })
             .split(area);
 
         self.draw_header(frame, chunks[0], p);
@@ -1091,8 +1293,14 @@ impl TuiApp {
             ActiveTab::Programs => self.draw_programs(frame, chunks[2], p),
         }
 
-        self.draw_actions(frame, chunks[3], p);
-        self.draw_footer(frame, chunks[4], p);
+        if has_progress {
+            self.draw_progress_bar(frame, chunks[3], p);
+            self.draw_actions(frame, chunks[4], p);
+            self.draw_footer(frame, chunks[5], p);
+        } else {
+            self.draw_actions(frame, chunks[3], p);
+            self.draw_footer(frame, chunks[4], p);
+        }
 
         if self.feedback_modal.is_some() {
             self.draw_modal(frame, area, p);
@@ -1480,6 +1688,47 @@ impl TuiApp {
         frame.render_widget(details, cols[1]);
     }
 
+    fn draw_progress_bar(&self, frame: &mut Frame, area: Rect, p: ThemePalette) {
+        let Some(prog) = &self.activity_progress else {
+            return;
+        };
+
+        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let spin = SPINNER[self.spinner_tick % SPINNER.len()];
+
+        let (ratio, label) = if prog.total > 0 {
+            let r = (prog.current as f64 / prog.total as f64).clamp(0.0, 1.0);
+            let pct = (r * 100.0).round() as usize;
+            (
+                r,
+                format!(" {spin} {} ({}/{} • {pct}%) ", prog.label, prog.current, prog.total),
+            )
+        } else {
+            // Oscila suavemente entre 15% e 90% para atividades indeterminadas
+            let phase = (self.spinner_tick % 30) as f64;
+            let wave = if phase <= 15.0 {
+                phase / 15.0
+            } else {
+                (30.0 - phase) / 15.0
+            };
+            (0.15 + 0.75 * wave, format!(" {spin} {} ", prog.label))
+        };
+
+        let gauge = Gauge::default()
+            .block(
+                Block::default()
+                    .title(" Progresso da Atividade ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(p.accent))
+                    .style(Style::default().bg(p.surface)),
+            )
+            .gauge_style(Style::default().fg(p.accent).bg(p.bg).add_modifier(Modifier::BOLD))
+            .ratio(ratio)
+            .label(Span::styled(label, Style::default().fg(p.fg).add_modifier(Modifier::BOLD)));
+        frame.render_widget(gauge, area);
+    }
+
     fn draw_actions(&mut self, frame: &mut Frame, area: Rect, p: ThemePalette) {
         let btns: Vec<(String, ActionId, bool)> = match self.active_tab {
             ActiveTab::Optimizations => {
@@ -1683,7 +1932,7 @@ pub fn run(os_version: WindowsVersion) -> io::Result<()> {
     let mut app = TuiApp::new(os_version);
 
     while !app.should_quit {
-        app.poll_install_events();
+        app.poll_background_tasks();
         terminal.draw(|frame| app.draw(frame))?;
 
         if event::poll(Duration::from_millis(100))? {
