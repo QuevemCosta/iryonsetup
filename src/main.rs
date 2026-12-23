@@ -38,8 +38,19 @@ fn main() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
 
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
+            eframe::egui_wgpu::WgpuSetupCreateNew {
+                native_adapter_selector: Some(std::sync::Arc::new(select_best_wgpu_adapter)),
+                ..Default::default()
+            },
+        ),
+        ..Default::default()
+    };
+
     let native_options = eframe::NativeOptions {
         viewport,
+        wgpu_options,
         ..Default::default()
     };
 
@@ -55,4 +66,44 @@ fn main() {
         );
         std::process::exit(1);
     }
+}
+
+/// Seleciona o melhor adaptador `wgpu` compatível com a superfície, priorizando
+/// GPUs dedicadas/integradas e aceitando adaptadores de software (ex.: WARP DX12)
+/// como fallback para VMs e ambientes sem aceleração 3D.
+fn select_best_wgpu_adapter(
+    adapters: &[eframe::egui_wgpu::wgpu::Adapter],
+    surface: Option<&eframe::egui_wgpu::wgpu::Surface<'_>>,
+) -> Result<eframe::egui_wgpu::wgpu::Adapter, String> {
+    use eframe::egui_wgpu::wgpu::{Backend, DeviceType};
+
+    let priority = |adapter: &eframe::egui_wgpu::wgpu::Adapter| -> (u8, u8) {
+        let info = adapter.get_info();
+        let dev_rank = match info.device_type {
+            DeviceType::DiscreteGpu => 0,
+            DeviceType::IntegratedGpu => 1,
+            DeviceType::VirtualGpu => 2,
+            DeviceType::Other => 3,
+            DeviceType::Cpu => 4,
+        };
+        let backend_rank = match info.backend {
+            Backend::Dx12 => 0,
+            Backend::Vulkan => 1,
+            Backend::Gl => 2,
+            _ => 3,
+        };
+        (dev_rank, backend_rank)
+    };
+
+    adapters
+        .iter()
+        .filter(|adapter| surface.map_or(true, |s| adapter.is_surface_supported(s)))
+        .min_by_key(|adapter| priority(adapter))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Nenhum adaptador gráfico compatível encontrado ({} verificado(s))",
+                adapters.len()
+            )
+        })
 }

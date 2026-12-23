@@ -15,7 +15,7 @@ strip = true          # Remove símbolos de debug
 
 [dependencies]
 # Interface gráfica nativa sem OpenGL/WebView (usa wgpu/DirectX 12 no Windows, com fallback WARP)
-eframe = { version = "0.29", default-features = false, features = ["wgpu", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
 
 # Acesso direto ao Registro do Windows (HKLM / HKCU)
 winreg = "0.52"

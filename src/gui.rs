@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, Label, Margin, RichText, Rounding, Stroke, Vec2};
+use eframe::egui::{self, Color32, Label, Margin, RichText, CornerRadius, Stroke, Vec2};
 
 use crate::oem::{convert_and_install_logo, format_br_phone, pick_logo_image_file, OemInfo};
 use crate::optimizations::{
@@ -361,7 +361,7 @@ impl IryonApp {
                 1.0_f32,
                 if enabled { p.accent } else { p.border },
             ))
-            .rounding(Rounding::same(6.0))
+            .corner_radius(CornerRadius::same(6))
             .min_size(Vec2::new(0.0, 30.0));
         ui.add_enabled(enabled, btn)
     }
@@ -375,7 +375,7 @@ impl IryonApp {
         let btn = egui::Button::new(RichText::new(text).color(p.text_primary))
             .fill(p.secondary_btn_bg)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .rounding(Rounding::same(6.0))
+            .corner_radius(CornerRadius::same(6))
             .min_size(Vec2::new(0.0, 30.0));
         ui.add_enabled(enabled, btn)
     }
@@ -384,7 +384,7 @@ impl IryonApp {
         let badge = egui::Button::new(RichText::new("i").small().strong().color(p.text_secondary))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .rounding(Rounding::same(10.0))
+            .corner_radius(CornerRadius::same(10))
             .min_size(Vec2::splat(18.0));
         ui.add(badge).on_hover_text(tooltip);
     }
@@ -571,11 +571,11 @@ impl IryonApp {
                     self.theme_mode.save();
                 }
 
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(p.os_badge_bg)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .rounding(Rounding::same(14.0))
-                    .inner_margin(Margin::symmetric(12.0, 5.0))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(12, 5))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!("SO: {}", self.os_version.display_name()))
@@ -589,11 +589,11 @@ impl IryonApp {
 
         ui.add_space(10.0);
 
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(p.bg_card)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .rounding(Rounding::same(18.0))
-            .inner_margin(Margin::same(4.0))
+            .corner_radius(CornerRadius::same(18))
+            .inner_margin(Margin::same(4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let tabs = [
@@ -619,7 +619,7 @@ impl IryonApp {
                             Color32::TRANSPARENT
                         })
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(14.0))
+                        .corner_radius(CornerRadius::same(14))
                         .min_size(Vec2::new(0.0, 28.0));
 
                         if ui.add(btn).clicked() {
@@ -695,11 +695,11 @@ impl IryonApp {
             return;
         }
 
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(p.bg_card)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::same(14.0))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.label(RichText::new(heading).strong().size(14.5).color(p.text_primary));
                 ui.add_space(10.0);
@@ -717,11 +717,11 @@ impl IryonApp {
                     };
                     let row_border = if item.checked { p.accent } else { p.border };
 
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(row_fill)
                         .stroke(Stroke::new(1.0_f32, row_border))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(12.0, 9.0))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 9))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut item.checked, "");
@@ -816,11 +816,11 @@ impl IryonApp {
         ui.add_space(12.0);
 
         if self.startup_items.is_empty() {
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(p.bg_card)
                 .stroke(Stroke::new(1.0_f32, p.border))
-                .rounding(Rounding::same(10.0))
-                .inner_margin(Margin::same(18.0))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new("Nenhum aplicativo encontrado nas chaves de inicialização.")
@@ -830,11 +830,11 @@ impl IryonApp {
             return;
         }
 
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(p.bg_card)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::same(14.0))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 let len = self.startup_items.len();
                 for (pos, item) in self.startup_items.iter_mut().enumerate() {
@@ -846,11 +846,11 @@ impl IryonApp {
                     };
                     let border = if item.enabled { p.accent } else { p.border };
 
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(fill)
                         .stroke(Stroke::new(1.0_f32, border))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(12.0, 9.0))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 9))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut item.enabled, "");
@@ -961,11 +961,11 @@ impl IryonApp {
         let defaults = OemInfo::default();
         let inner_w = (outer_w - 30.0).max(160.0);
 
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(p.bg_card)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::same(14.0))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
@@ -992,7 +992,7 @@ impl IryonApp {
                     ui.add(
                         egui::TextEdit::singleline(value)
                             .desired_width(inner_w)
-                            .margin(Margin::symmetric(10.0, 7.0))
+                            .margin(Margin::symmetric(10, 7))
                             .hint_text(hint),
                     );
                     ui.add_space(8.0);
@@ -1026,7 +1026,7 @@ impl IryonApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.oem_info.logo)
                             .desired_width(remaining)
-                            .margin(Margin::symmetric(10.0, 7.0))
+                            .margin(Margin::symmetric(10, 7))
                             .hint_text(&defaults.logo),
                     );
                 });
@@ -1037,11 +1037,11 @@ impl IryonApp {
         let p = self.theme_mode.palette();
         let inner_w = (outer_w - 30.0).max(150.0);
 
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(p.bg_card)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::same(14.0))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
@@ -1058,11 +1058,11 @@ impl IryonApp {
                 ui.add_space(16.0);
 
                 ui.vertical_centered(|ui| {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(p.bg_input)
                         .stroke(Stroke::new(1.0_f32, p.border))
-                        .rounding(Rounding::same(10.0))
-                        .inner_margin(Margin::same(8.0))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(8))
                         .show(ui, |ui| {
                             ui.set_min_size(Vec2::splat(136.0));
                             ui.set_max_size(Vec2::splat(136.0));
@@ -1114,11 +1114,11 @@ impl IryonApp {
 
         if !self.winget_available {
             let installing_winget = self.winget_install_rx.is_some();
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(p.bg_card)
                 .stroke(Stroke::new(1.0_f32, p.status_err))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(Margin::symmetric(14.0, 10.0))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.colored_label(p.status_err, "●");
@@ -1180,11 +1180,11 @@ impl IryonApp {
             return;
         }
 
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(p.bg_card)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::same(14.0))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.label(RichText::new(heading).strong().size(14.5).color(p.text_primary));
                 ui.add_space(10.0);
@@ -1203,11 +1203,11 @@ impl IryonApp {
                             };
                             let border = if item.selected { p.accent } else { p.border };
 
-                            egui::Frame::none()
+                            egui::Frame::NONE
                                 .fill(fill)
                                 .stroke(Stroke::new(1.0_f32, border))
-                                .rounding(Rounding::same(8.0))
-                                .inner_margin(Margin::same(10.0))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(10))
                                 .show(col_ui, |ui| {
                                     ui.set_min_height(62.0);
                                     ui.horizontal(|ui| {
@@ -1608,9 +1608,9 @@ impl eframe::App for IryonApp {
 
         egui::TopBottomPanel::top("header_panel")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(p.bg_main)
-                    .inner_margin(Margin::symmetric(18.0, 12.0)),
+                    .inner_margin(Margin::symmetric(18, 12)),
             )
             .show_separator_line(true)
             .show(ctx, |ui| {
@@ -1619,9 +1619,9 @@ impl eframe::App for IryonApp {
 
         egui::TopBottomPanel::bottom("footer_panel")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(p.bg_main)
-                    .inner_margin(Margin::symmetric(18.0, 12.0)),
+                    .inner_margin(Margin::symmetric(18, 12)),
             )
             .show_separator_line(true)
             .show(ctx, |ui| {
@@ -1630,9 +1630,9 @@ impl eframe::App for IryonApp {
 
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(p.bg_main)
-                    .inner_margin(Margin::symmetric(18.0, 14.0)),
+                    .inner_margin(Margin::symmetric(18, 14)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
@@ -1669,7 +1669,7 @@ impl IryonApp {
                 ui.allocate_rect(rect, egui::Sense::click());
                 ui.painter().rect_filled(
                     rect,
-                    Rounding::ZERO,
+                    CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 140),
                 );
             });
@@ -1682,7 +1682,7 @@ impl IryonApp {
             .fixed_size(Vec2::new(440.0, 0.0))
             .order(egui::Order::Foreground)
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(p.bg_card)
                     .stroke(Stroke::new(
                         1.5_f32,
@@ -1692,8 +1692,8 @@ impl IryonApp {
                             p.accent
                         },
                     ))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(Margin::same(18.0)),
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(18)),
             )
             .show(ctx, |ui| {
                 let badge_color = if modal.is_error {
@@ -1719,11 +1719,11 @@ impl IryonApp {
 
                 if let Some(solution) = &modal.solution {
                     ui.add_space(12.0);
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(p.bg_input)
                         .stroke(Stroke::new(1.0_f32, p.border))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::same(10.0))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new("Possível solução:")
