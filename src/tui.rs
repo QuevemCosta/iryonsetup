@@ -33,8 +33,10 @@ use crate::optimizations::{
 };
 use crate::os::WindowsVersion;
 use crate::programs::{
-    is_winget_available, load_essential_programs, start_batch_install, start_winget_install,
-    InstallProgressEvent, ProgramCategory, ProgramInstallState, ProgramItem,
+    find_local_installer, is_winget_available, load_essential_programs,
+    load_local_installers_dir, pick_installers_folder, refresh_programs_with_local,
+    save_local_installers_dir, start_batch_install, start_winget_install, InstallProgressEvent,
+    ProgramInstallState, ProgramItem, ProgramOrigin,
 };
 use crate::startup::{apply_startup_changes, load_startup_items, StartupItem};
 use crate::system::powershell::run_powershell;
@@ -207,6 +209,8 @@ enum ActionId {
     OemSave,
     ProgSelectAll,
     ProgClearAll,
+    ProgBrowseFolder,
+    ProgEditFolder,
     ProgInstall,
     ProgInstallWinget,
     ModalClose,
@@ -240,6 +244,7 @@ struct HitMap {
     list_area: Option<Rect>,
     list_offset: usize,
     oem_fields: Vec<(Rect, usize)>,
+    prog_dir_box: Option<Rect>,
     buttons: Vec<(Rect, ActionId)>,
 }
 
@@ -260,6 +265,8 @@ struct TuiApp {
     programs: Vec<ProgramItem>,
     prog_selected: usize,
     prog_state: ListState,
+    local_installers_dir: String,
+    prog_editing_dir: bool,
     install_rx: Option<Receiver<InstallProgressEvent>>,
     winget_available: bool,
     winget_install_rx: Option<Receiver<Result<(), String>>>,
@@ -283,9 +290,11 @@ impl TuiApp {
         let items = load_optimizations_for_os(os_version);
         let startup_items = load_startup_items();
         let oem_info = OemInfo::load_from_registry();
-        let programs = load_essential_programs();
+        let local_installers_path = load_local_installers_dir();
+        let programs = load_essential_programs(&local_installers_path);
         let theme_mode = ThemeMode::load();
         let winget_available = is_winget_available();
+        let local_installers_dir = local_installers_path.to_string_lossy().to_string();
 
         let mut opt_state = ListState::default();
         if !items.is_empty() {
@@ -316,6 +325,8 @@ impl TuiApp {
             programs,
             prog_selected: 0,
             prog_state,
+            local_installers_dir,
+            prog_editing_dir: false,
             install_rx: None,
             winget_available,
             winget_install_rx: None,
@@ -481,16 +492,12 @@ impl TuiApp {
             while let Ok(event) = rx.try_recv() {
                 match event {
                     InstallProgressEvent::Started {
-                        winget_id,
+                        item_id,
                         name,
                         index,
                         total,
                     } => {
-                        if let Some(p) = self
-                            .programs
-                            .iter_mut()
-                            .find(|p| p.entry.winget_id == winget_id)
-                        {
+                        if let Some(p) = self.programs.iter_mut().find(|p| p.id() == item_id) {
                             p.state = ProgramInstallState::Installing;
                         }
                         self.activity_progress = Some(ActivityProgress {
@@ -502,16 +509,25 @@ impl TuiApp {
                         self.status_message =
                             Some(format!("Instalando ({index}/{total}): {name}..."));
                     }
-                    InstallProgressEvent::FinishedItem { winget_id, result } => {
-                        if let Some(p) = self
-                            .programs
-                            .iter_mut()
-                            .find(|p| p.entry.winget_id == winget_id)
-                        {
+                    InstallProgressEvent::FallbackLocal {
+                        name,
+                        file_name,
+                    } => {
+                        self.status_is_error = false;
+                        self.status_message = Some(format!(
+                            "Winget falhou para {name}; tentando instalador local ({file_name})..."
+                        ));
+                    }
+                    InstallProgressEvent::FinishedItem { item_id, result } => {
+                        if let Some(p) = self.programs.iter_mut().find(|p| p.id() == item_id) {
                             p.state = match result {
-                                Ok(()) => {
+                                Ok(crate::programs::InstallSource::Winget) => {
                                     p.selected = false;
                                     ProgramInstallState::Installed
+                                }
+                                Ok(crate::programs::InstallSource::Local(file_name)) => {
+                                    p.selected = false;
+                                    ProgramInstallState::InstalledLocal(file_name)
                                 }
                                 Err(err) => ProgramInstallState::Failed(err),
                             };
@@ -921,36 +937,89 @@ impl TuiApp {
                     }
                 }
             }
+            ActionId::ProgBrowseFolder => {
+                if self.install_rx.is_none() && self.winget_install_rx.is_none() {
+                    self.prog_editing_dir = false;
+                    if let Some(folder) = pick_installers_folder() {
+                        self.local_installers_dir = folder.to_string_lossy().to_string();
+                        self.refresh_programs_list();
+                        match save_local_installers_dir(&folder) {
+                            Ok(()) => {
+                                self.status_is_error = false;
+                                self.status_message = Some(format!(
+                                    "Pasta de instaladores definida: {}",
+                                    self.local_installers_dir
+                                ));
+                            }
+                            Err(err) => {
+                                self.status_is_error = true;
+                                self.status_message = Some(format!(
+                                    "Pasta selecionada, mas falhou ao salvar config: {err}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            ActionId::ProgEditFolder => {
+                if self.install_rx.is_none() && self.winget_install_rx.is_none() {
+                    self.prog_editing_dir = !self.prog_editing_dir;
+                    if !self.prog_editing_dir {
+                        self.commit_local_installers_dir();
+                    }
+                }
+            }
             ActionId::ProgInstall => {
                 if self.install_rx.is_some() || self.winget_install_rx.is_some() {
                     return;
                 }
-                let selected_count = self.programs.iter().filter(|pr| pr.selected).count();
-                if selected_count == 0 {
+                if self.prog_editing_dir {
+                    self.prog_editing_dir = false;
+                    self.commit_local_installers_dir();
+                }
+                let selected_origins: Vec<ProgramOrigin> = self
+                    .programs
+                    .iter()
+                    .filter(|pr| pr.selected)
+                    .map(|pr| pr.origin.clone())
+                    .collect();
+                if selected_origins.is_empty() {
                     return;
                 }
                 self.winget_available = is_winget_available();
-                if !self.winget_available {
+                let local_dir_trimmed = self.local_installers_dir.trim();
+                let local_dir = if local_dir_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(local_dir_trimmed))
+                };
+                let has_local_match = selected_origins.iter().any(|origin| match origin {
+                    ProgramOrigin::LocalFile { .. } => true,
+                    ProgramOrigin::Catalog(entry) => local_dir
+                        .as_deref()
+                        .and_then(|dir| find_local_installer(dir, entry))
+                        .is_some(),
+                });
+
+                if !self.winget_available && !has_local_match {
                     self.show_error_modal(
                         "Winget não encontrado",
-                        "O gerenciador de pacotes winget.exe não está instalado ou não está disponível no PATH.",
-                        Some("Pressione Instalar Winget para baixar e registrar automaticamente o Instalador de Aplicativo oficial da Microsoft.".to_string()),
+                        "O winget.exe não está disponível e nenhum instalador compatível foi encontrado na pasta local.",
+                        Some("Pressione Instalar Winget ou selecione/adicione os executáveis (.exe/.msi) na pasta de instaladores locais.".to_string()),
                         true,
                     );
                 } else {
-                    let entries: Vec<_> = self
-                        .programs
-                        .iter()
-                        .filter(|pr| pr.selected)
-                        .map(|pr| pr.entry)
-                        .collect();
-                    let total = entries.len();
+                    let total = selected_origins.len();
                     self.activity_progress = Some(ActivityProgress {
                         label: "Preparando instalação de programas".to_string(),
                         current: 0,
                         total,
                     });
-                    self.install_rx = Some(start_batch_install(entries));
+                    self.install_rx = Some(start_batch_install(
+                        selected_origins,
+                        local_dir,
+                        self.winget_available,
+                    ));
                 }
             }
             ActionId::ProgInstallWinget => {
@@ -1087,6 +1156,29 @@ impl TuiApp {
             return;
         }
 
+        // Modo de edição do caminho da pasta de instaladores locais na aba Programas
+        if self.active_tab == ActiveTab::Programs && self.prog_editing_dir {
+            match code {
+                KeyCode::Esc => {
+                    self.prog_editing_dir = false;
+                    self.local_installers_dir =
+                        load_local_installers_dir().to_string_lossy().to_string();
+                }
+                KeyCode::Enter => {
+                    self.prog_editing_dir = false;
+                    self.commit_local_installers_dir();
+                }
+                KeyCode::Backspace => {
+                    self.local_installers_dir.pop();
+                }
+                KeyCode::Char(c) => {
+                    self.local_installers_dir.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match code {
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
                 self.should_quit = true;
@@ -1119,7 +1211,11 @@ impl TuiApp {
                 ActiveTab::Optimizations => self.trigger_action(ActionId::OptReload),
                 ActiveTab::Startup => self.trigger_action(ActionId::StartupReload),
                 ActiveTab::OemInfo => self.trigger_action(ActionId::OemReload),
-                ActiveTab::Programs => {}
+                ActiveTab::Programs => {
+                    self.refresh_programs_list();
+                    self.status_is_error = false;
+                    self.status_message = Some("Lista de instaladores locais atualizada.".to_string());
+                }
             },
             KeyCode::Char('l') | KeyCode::Char('L') => match self.active_tab {
                 ActiveTab::Optimizations => self.trigger_action(ActionId::OptLightProfile),
@@ -1136,14 +1232,18 @@ impl TuiApp {
                     self.trigger_action(ActionId::RestartExplorer);
                 } else if self.active_tab == ActiveTab::OemInfo {
                     self.oem_editing = true;
+                } else if self.active_tab == ActiveTab::Programs {
+                    self.trigger_action(ActionId::ProgEditFolder);
                 }
             }
             KeyCode::Char('s') | KeyCode::Char('S') if self.active_tab == ActiveTab::OemInfo => {
                 self.trigger_action(ActionId::OemSave);
             }
-            KeyCode::Char('p') | KeyCode::Char('P') if self.active_tab == ActiveTab::OemInfo => {
-                self.trigger_action(ActionId::OemDefaults);
-            }
+            KeyCode::Char('p') | KeyCode::Char('P') => match self.active_tab {
+                ActiveTab::OemInfo => self.trigger_action(ActionId::OemDefaults),
+                ActiveTab::Programs => self.trigger_action(ActionId::ProgBrowseFolder),
+                _ => {}
+            },
             KeyCode::Char('x') | KeyCode::Char('X') if self.active_tab == ActiveTab::OemInfo => {
                 self.trigger_action(ActionId::OemClear);
             }
@@ -1217,6 +1317,12 @@ impl TuiApp {
                             }
                             return;
                         }
+                    }
+                } else if self.active_tab == ActiveTab::Programs
+                    && self.hit_map.prog_dir_box.is_some_and(contains)
+                {
+                    if self.install_rx.is_none() && self.winget_install_rx.is_none() {
+                        self.prog_editing_dir = true;
                     }
                 } else if let Some(list_rect) = self.hit_map.list_area {
                     if contains(list_rect) {
@@ -1617,11 +1723,102 @@ impl TuiApp {
         frame.render_widget(hint, rows[3]);
     }
 
+    fn refresh_programs_list(&mut self) {
+        let path = std::path::PathBuf::from(self.local_installers_dir.trim());
+        refresh_programs_with_local(&mut self.programs, &path);
+        if self.programs.is_empty() {
+            self.prog_selected = 0;
+            self.prog_state.select(None);
+        } else {
+            self.prog_selected = self.prog_selected.min(self.programs.len() - 1);
+            self.prog_state.select(Some(self.prog_selected));
+        }
+    }
+
+    fn commit_local_installers_dir(&mut self) {
+        let trimmed = self.local_installers_dir.trim().to_string();
+        if trimmed.is_empty() {
+            let def = crate::programs::default_local_installers_dir();
+            self.local_installers_dir = def.to_string_lossy().to_string();
+        } else {
+            self.local_installers_dir = trimmed;
+        }
+
+        self.refresh_programs_list();
+
+        let path = std::path::PathBuf::from(&self.local_installers_dir);
+        match save_local_installers_dir(&path) {
+            Ok(()) => {
+                self.status_is_error = false;
+                self.status_message = Some(format!(
+                    "Pasta de instaladores salva: {}",
+                    self.local_installers_dir
+                ));
+            }
+            Err(err) => {
+                self.status_is_error = true;
+                self.status_message = Some(err);
+            }
+        }
+    }
+
     fn draw_programs(&mut self, frame: &mut Frame, area: Rect, p: ThemePalette) {
+        let outer = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(6)])
+            .split(area);
+
+        let local_path = std::path::Path::new(self.local_installers_dir.trim());
+        let detected_count = self
+            .programs
+            .iter()
+            .filter(|pr| match &pr.origin {
+                ProgramOrigin::LocalFile { .. } => true,
+                ProgramOrigin::Catalog(entry) => find_local_installer(local_path, entry).is_some(),
+            })
+            .count();
+
+        let dir_title = if self.prog_editing_dir {
+            " Pasta de Instaladores Locais (editando — Enter salva, Esc cancela) "
+        } else {
+            " Pasta de Instaladores Locais / Fallback ([P] Procurar | [E] Editar) "
+        };
+        let dir_border = if self.prog_editing_dir { p.accent } else { p.border };
+        let dir_text = if self.prog_editing_dir {
+            Line::from(vec![
+                Span::styled(&self.local_installers_dir, Style::default().fg(p.fg).add_modifier(Modifier::BOLD)),
+                Span::styled("|", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+            ])
+        } else {
+            let (badge_txt, badge_col) = if detected_count > 0 {
+                (format!("  • {detected_count} instalador(es) detectado(s)"), p.ok)
+            } else if local_path.is_dir() {
+                ("  • pasta vazia / nenhum instalador compatível".to_string(), p.fg_muted)
+            } else {
+                ("  • pasta ainda não existe".to_string(), p.fg_muted)
+            };
+            Line::from(vec![
+                Span::styled(" ", Style::default()),
+                Span::styled(&self.local_installers_dir, Style::default().fg(p.fg)),
+                Span::styled(badge_txt, Style::default().fg(badge_col)),
+            ])
+        };
+
+        let dir_box = Paragraph::new(dir_text).block(
+            Block::default()
+                .title(dir_title)
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(dir_border))
+                .style(Style::default().bg(p.surface)),
+        );
+        frame.render_widget(dir_box, outer[0]);
+        self.hit_map.prog_dir_box = Some(outer[0]);
+
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-            .split(area);
+            .split(outer[1]);
 
         let list_items: Vec<ListItem> = self
             .programs
@@ -1629,29 +1826,37 @@ impl TuiApp {
             .map(|pr| {
                 let mark = if pr.selected { "[x]" } else { "[ ]" };
                 let mark_color = if pr.selected { p.ok } else { p.fg_muted };
-                let cat = match pr.entry.category {
-                    ProgramCategory::Browsers => "Nav",
-                    ProgramCategory::UtilitiesAndProductivity => "Util",
+                let cat = pr.category_tag();
+                let has_local = match &pr.origin {
+                    ProgramOrigin::LocalFile { .. } => false,
+                    ProgramOrigin::Catalog(entry) => find_local_installer(local_path, entry).is_some(),
                 };
                 let (st_txt, st_col) = match &pr.state {
                     ProgramInstallState::Idle => ("", p.fg_muted),
                     ProgramInstallState::Installing => (" [Instalando...]", p.warn),
                     ProgramInstallState::Installed => (" [Instalado]", p.ok),
+                    ProgramInstallState::InstalledLocal(_) => (" [Instalado (Local)]", p.ok),
                     ProgramInstallState::Failed(_) => (" [Erro]", p.err),
                 };
-                ListItem::new(Line::from(vec![
+                let mut spans = vec![
                     Span::styled(format!(" {mark} "), Style::default().fg(mark_color).add_modifier(Modifier::BOLD)),
                     Span::styled(format!("[{cat}] "), Style::default().fg(p.accent)),
-                    Span::styled(pr.entry.name, Style::default().fg(p.fg)),
-                    Span::styled(st_txt, Style::default().fg(st_col).add_modifier(Modifier::BOLD)),
-                ]))
+                    Span::styled(pr.name().to_string(), Style::default().fg(p.fg)),
+                ];
+                if has_local && pr.state == ProgramInstallState::Idle {
+                    spans.push(Span::styled(" [Local disponível]", Style::default().fg(p.ok)));
+                }
+                if !st_txt.is_empty() {
+                    spans.push(Span::styled(st_txt, Style::default().fg(st_col).add_modifier(Modifier::BOLD)));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
 
         let title = if self.winget_available {
-            " Programas Essenciais (winget pronto) "
+            " Programas Essenciais (winget pronto + fallback local) "
         } else {
-            " Programas Essenciais (winget NÃO detectado — [W] Instalar) "
+            " Programas Essenciais (winget NÃO detectado — [W] Instalar ou usar pasta local) "
         };
 
         let list = List::new(list_items)
@@ -1671,16 +1876,51 @@ impl TuiApp {
 
         let detail_lines = if let Some(pr) = self.programs.get(self.prog_selected) {
             let mut lines = vec![
-                Line::from(Span::styled(pr.entry.name, Style::default().fg(p.accent).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(pr.name().to_string(), Style::default().fg(p.accent).add_modifier(Modifier::BOLD))),
                 Line::from(""),
-                Line::from(Span::styled(pr.entry.description, Style::default().fg(p.fg))),
+                Line::from(Span::styled(pr.description().to_string(), Style::default().fg(p.fg))),
                 Line::from(""),
-                Line::from(vec![
-                    Span::styled("ID winget: ", Style::default().fg(p.fg_muted)),
-                    Span::styled(pr.entry.winget_id, Style::default().fg(p.fg_muted)),
-                ]),
             ];
-            if let ProgramInstallState::Failed(err) = &pr.state {
+            match &pr.origin {
+                ProgramOrigin::Catalog(entry) => {
+                    let local_match = find_local_installer(local_path, entry);
+                    let (local_txt, local_col) = match local_match {
+                        Some(path) => (
+                            path.file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("detectado")
+                                .to_string(),
+                            p.ok,
+                        ),
+                        None => ("Não encontrado na pasta".to_string(), p.fg_muted),
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled("ID winget: ", Style::default().fg(p.fg_muted)),
+                        Span::styled(entry.winget_id, Style::default().fg(p.fg_muted)),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("Fallback local: ", Style::default().fg(p.fg_muted)),
+                        Span::styled(local_txt, Style::default().fg(local_col)),
+                    ]));
+                }
+                ProgramOrigin::LocalFile { file_name, path, .. } => {
+                    lines.push(Line::from(vec![
+                        Span::styled("Arquivo local: ", Style::default().fg(p.fg_muted)),
+                        Span::styled(file_name.clone(), Style::default().fg(p.ok)),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("Caminho: ", Style::default().fg(p.fg_muted)),
+                        Span::styled(path.to_string_lossy().to_string(), Style::default().fg(p.fg_muted)),
+                    ]));
+                }
+            }
+            if let ProgramInstallState::InstalledLocal(file_name) = &pr.state {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("Instalado localmente via: {file_name}"),
+                    Style::default().fg(p.ok),
+                )));
+            } else if let ProgramInstallState::Failed(err) = &pr.state {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled("Erro:", Style::default().fg(p.err).add_modifier(Modifier::BOLD))));
                 lines.push(Line::from(Span::styled(err.as_str(), Style::default().fg(p.err))));
@@ -1786,8 +2026,10 @@ impl TuiApp {
             ActiveTab::Programs => {
                 let selected = self.programs.iter().filter(|pr| pr.selected).count();
                 let mut v = vec![
-                    ("[A] Selecionar Todos".to_string(), ActionId::ProgSelectAll, false),
-                    ("[D] Limpar Seleção".to_string(), ActionId::ProgClearAll, false),
+                    ("[A] Sel. Todos".to_string(), ActionId::ProgSelectAll, false),
+                    ("[D] Limpar".to_string(), ActionId::ProgClearAll, false),
+                    ("[P] Pasta Local".to_string(), ActionId::ProgBrowseFolder, false),
+                    ("[E] Editar Caminho".to_string(), ActionId::ProgEditFolder, false),
                     (format!("[I/Enter] Instalar ({selected})"), ActionId::ProgInstall, true),
                 ];
                 if !self.winget_available {

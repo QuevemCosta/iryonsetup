@@ -52,7 +52,7 @@ iryonsetup/
     ├── optimizations.rs        # Leitura bidirecional, execução assíncrona e aplicação via Registro/SPI
     ├── startup.rs              # Gerenciamento não destrutivo de aplicativos de inicialização (StartupApproved)
     ├── oem.rs                  # Edição de OEMInformation, formatação de telefone e BMP 24-bit 120×120
-    ├── programs.rs             # Catálogo, fila assíncrona via winget e instalador do próprio winget
+    ├── programs.rs             # Catálogo, fila assíncrona via winget, fallback/descoberta local e instalador do winget
     └── system/
         ├── mod.rs              # Módulo de acesso ao sistema
         ├── registry.rs         # Helpers diretos para HKLM/HKCU (DWORD, SZ, BINARY)
@@ -147,15 +147,24 @@ Permite personalizar os dados de fabricante e suporte exibidos nas propriedades 
 
 ### 4. Aba `[4] Programas`
 
-Permite instalar aplicativos de terceiros silenciosamente via `winget` sem travar a interface. Caso o `winget` não esteja disponível no sistema, a opção **[W] Instalar Winget** realiza o download e registro automático do *App Installer* com suas dependências.
+Permite instalar aplicativos de terceiros silenciosamente via `winget` com **fallback automático para instaladores locais** (`.exe`/`.msi`) sem travar a interface. Caso o `winget` não esteja disponível no sistema, a opção **[W] Instalar Winget** realiza o download e registro automático do *App Installer* com suas dependências — ou você pode instalar diretamente a partir da pasta local.
 
-**Catálogo atual:**
+**Catálogo padrão:**
 - **Navegadores:** Mozilla Firefox, Google Chrome, Vivaldi.
 - **Utilitários e Produtividade:** Pacote Office (Microsoft 365), PDFgear, WinRAR.
 
+**Pasta de instaladores locais (Fallback & Executáveis Avulsos):**
+- **Pasta padrão:** `.\instaladores` ao lado do executável `iryon-setup.exe` (caminho salvo automaticamente em `iryon-installers.cfg` ou `%LOCALAPPDATA%\IryonSetup\installers_dir.txt`).
+- **Configuração da pasta:** pressione **`[P]` Pasta Local** para escolher pelo seletor gráfico do Windows ou **`[E]` Editar Caminho** (ou clique na caixa da pasta) para digitar/colar o caminho manualmente. Pressione **`[R]`** para atualizar a listagem.
+- **Listagem inteligente:**
+  - Itens do catálogo que possuem instalador compatível na pasta exibem o indicador `[Local disponível]`.
+  - Outros arquivos `.exe` ou `.msi` colocados na pasta aparecem automaticamente na lista com a tag `[Local]`, podendo ser selecionados e instalados normalmente.
+- **Fallback automático:** se o `winget` falhar ou não estiver instalado, o aplicativo busca e executa automaticamente o instalador correspondente na pasta configurada (`.msi` via `msiexec /i ... /qn /norestart` e `.exe` com as flags silenciosas configuradas).
+
 **Fluxo de uso:**
-1. Marque os programas desejados com `Espaço`/clique (ou `[A]` Selecionar Todos / `[D]` Limpar Seleção).
-2. Pressione `[I]` ou `Enter` para iniciar a instalação em lote e acompanhe a barra de progresso.
+1. (Opcional) Coloque seus instaladores `.exe`/`.msi` na pasta padrão `.\instaladores` ou selecione outra pasta com `[P]` / `[E]`.
+2. Marque os programas desejados com `Espaço`/clique (ou `[A]` Sel. Todos / `[D]` Limpar).
+3. Pressione `[I]` ou `Enter` para iniciar a instalação em lote e acompanhe a barra de progresso.
 
 ---
 
@@ -167,4 +176,4 @@ Permite instalar aplicativos de terceiros silenciosamente via `winget` sem trava
 
 ### Adicionar um novo programa (`winget`)
 1. Consulte o ID exato com `winget search <nome>`.
-2. Adicione uma nova entrada `ProgramEntry` na constante `ESSENTIAL_PROGRAMS` em [src/programs.rs](src/programs.rs). A TUI exibirá o item automaticamente na lista.
+2. Adicione uma nova entrada `ProgramEntry` na constante `ESSENTIAL_PROGRAMS` em [src/programs.rs](src/programs.rs), informando também `local_keywords` e `silent_args` para o fallback local. A TUI exibirá o item automaticamente na lista.
